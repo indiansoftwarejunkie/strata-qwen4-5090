@@ -96,6 +96,12 @@ The dashboard's last section keeps a **daily usage** history (sessions, tokens g
 
 ![dashboard](docs/dashboard.png)
 
+**Known issue (found 2026-12-09, not yet understood):** in the long-agent benchmark (`docs/AGENT_BENCH.md`, "Lookup accuracy across all runs"), a
+log-entry lookup at about 400K tokens was answered wrongly in every turn for some agents (0/20 in 9 of 25 agent results), in runs after the admission and yield changes,
+while counting stayed correct. The cause is unknown; one suspect is how a conversation's K/V is carried between the single-request path, a slot and a paused long read.
+Until that is checked, do not rely on the dynamic-slot path for correctness-sensitive work at very long contexts. The `solo` preset serves one request at a time and does not use
+slots, and `dual` uses two fixed slots without the elastic memory; neither was run on this workload, so no claim is made for them either way.
+
 ### Conversation cache on disk (optional, off in the stock config)
 A finished conversation is kept in RAM so it can resume without re-reading its prompt (about 8 conversations, 15 GiB). With the SSD tier on (a Strata feature that we enabled and measured; see
 `docs/DYNAMIC_SLOTS_PLAN.md`), the oldest ones go to disk instead of being dropped and survive a restart. An 80K-token conversation resumes in about 0.3-0.7 s instead of

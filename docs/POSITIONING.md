@@ -52,7 +52,7 @@ One RTX 5090, one model, the project's own tests. Details and conditions are in 
 
 ## What this project claims
 * An experimental extension that lets Strata share GPU memory between concurrent requests, park idle conversations in RAM, and serve 512K requests beside small ones on a
-  32 GB card, with the measurements above.
+  32 GB card, with the measurements above. It has a known, unexplained correctness problem at very long contexts (see the open questions and `docs/AGENT_BENCH.md`).
 
 ## What it does not claim
 * It is not novel, first or state of the art. The mechanisms exist in vLLM, vAttention, SGLang and llama.cpp, and there is no head-to-head comparison with them.
@@ -63,6 +63,7 @@ One RTX 5090, one model, the project's own tests. Details and conditions are in 
 ## Open questions and untested areas
 * A controlled comparison against fixed slots and, if possible, vLLM, SGLang and llama.cpp on the same multi-user trace.
 * An exact-output equality test between the slot path and the single-request path.
+* **The lookup-accuracy problem** described in `docs/AGENT_BENCH.md`: find the cause, and check whether it also happens on the stock engine.
 * A long run at the card's power limit.
 * A test of the sparse-attention explanation above.
 * A page-level pool in place of the slot-level one.

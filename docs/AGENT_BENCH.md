@@ -28,8 +28,33 @@ Running the two agents back to back would take about 2 x 110 = 220 s, so running
 3. **Cached turns are slower in slots.** First token 0.6-1.4 s in a slot vs 0.2 s on the fast path.
 4. **The hand-back fix works.** When A1 finished, A2's last turn ran at 551 tok/s again (back on the fast path).
 5. **Memory was fine.** GPU memory peaked at 26.5-27.1 GiB (solo mode: 28.4), system RAM at 43-49 GiB.
-6. **Answers.** Counting was exact in every turn. Looking up one entry in the 380K log was right 16/20 (A1 alone), 16/20, 17/20: a model limit at this length, not a
-   serving effect (the same in all scenarios).
+6. **Answers (first three runs only).** Counting was exact in every turn. Looking up one entry in the 380K log was right 16/20 (A1 alone), 16/20, 17/20. At that point
+   this looked like a model limit at this length. **Later runs show it is not that simple: see "Lookup accuracy across all runs" below.**
+
+## Lookup accuracy across all runs (unresolved problem)
+The benchmark's checkable lookup question (find one log entry at about 380-440K tokens) was scored in every run. The counting answer was right in all of them. The lookup
+results, as `A1 / A2` out of 20 turns (a smaller turn count is marked):
+
+| run (in order) | what it was | lookup right |
+|---|---|---|
+| smoke | 3 turns | 3/3, 3/3 |
+| dynamic, A1 alone / A1+A2 / A1+A2+chat | the results above | 16 / 16, 17 / 17, 18 |
+| short-first | admission order changed (no yields yet) | 0 / 0 |
+| yield, A1+A2 and A1+A2+chat | chunk-boundary yield fixed | 0 / 14 and 0 / 17 |
+| read-length, A1+A2 and A1+A2+chat | | 0 / 0 and 13 / 14 |
+| trace3 (8 turns) | | 6/8, 6/8 |
+| short-first v2 | | 15 / 16 |
+| 8K chunk | | 0 / 0 |
+| clean build from this repo, A1+A2+chat | | 14 / 0 |
+
+A model that cannot find the entry at 400K tokens would score low everywhere, and the first runs scored 16-18 out of 20. Scores of 0 out of 20 for a whole agent, while the
+counting stays perfect, point at something in how that conversation was served, not at the model. A likely candidate is the K/V that a conversation carries when it moves
+between the single-request path and a slot, or is paused and resumed by the chunk-boundary yield: a wrong prefix is cached and then reused by every later turn of that
+agent. **This has not been tested.** The cause is not known, and neither is whether the problem exists on the stock Strata engine, since the stock engine was not
+run on this workload. Treat long-context lookups through the dynamic-slot path with caution until an exact-output comparison (the same conversation through the single-request
+path, a slot, and a yield-resume) has been done. The speed and latency results in this page stand as measured; they say nothing about answer correctness.
+
+Only two of these runs' raw files are included under `bench/results/`; the rest were run on the author's server.
 
 ## Caveats
 * The counted output is extremely predictable, so the fast path's speculative drafting makes it run at ~555 tok/s; ordinary prose is slower (about 430). Compare scenarios
