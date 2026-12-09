@@ -1,0 +1,62 @@
+solo    200000 tokens  prompt 205369  lookup right 6/8  yield log lines +0  short-request TTFT during the read -
+     q1 idx    1766 want 398 255  got '405 268 | 1 2 ' WRONG ttft 18.9s cached 0
+     q2 idx    3532 want 796 199  got '796 199 | 1 2 ' ok ttft 1.2s cached 196608
+     q3 idx    5298 want 197 143  got '197 143 | 1 2 ' ok ttft 1.5s cached 196608
+     q4 idx     911 want 395 25  got '395 25 | 1 2 3' ok ttft 1.4s cached 196608
+     q5 idx    2677 want 793 280  got '793 280 | 1 2 ' ok ttft 1.4s cached 196608
+     q6 idx    4443 want 194 224  got '201 237 | 1 2 ' WRONG ttft 1.4s cached 196608
+     q7 idx      56 want 392 106  got '392 106 | 1 2 ' ok ttft 1.4s cached 196608
+     q8 idx    1822 want 790 50  got '790 50 | 1 2 3' ok ttft 1.4s cached 196608
+slot    200000 tokens  prompt 205369  lookup right 4/8  yield log lines +0  short-request TTFT during the read -
+     q1 idx    1766 want 398 255  got '405 255 | 1 2 ' WRONG ttft 20.2s cached 0
+     q2 idx    3532 want 796 199  got 'Log SL200-1558' WRONG ttft 1.7s cached 196608
+     q3 idx    5298 want 197 143  got '197 143 | 1 2 ' ok ttft 1.3s cached 196608
+     q4 idx     911 want 395 25  got '395 25 | 1 2 3' ok ttft 1.3s cached 196608
+     q5 idx    2677 want 793 280  got 'unit 793 secto' WRONG ttft 1.3s cached 196608
+     q6 idx    4443 want 194 224  got '201 237 | 1 2 ' WRONG ttft 1.3s cached 196608
+     q7 idx      56 want 392 106  got '392 106 | 1 2 ' ok ttft 1.3s cached 196608
+     q8 idx    1822 want 790 50  got '790 50 | 1 2 3' ok ttft 1.3s cached 196608
+yield   200000 tokens  prompt 211524  lookup right 6/8  yield log lines +0  short-request TTFT during the read [1.2, 1.4, 1.6]
+     q1 idx    1766 want 398 255  got '405 268 | 1 2 ' WRONG ttft 21.4s cached 0
+     q2 idx    3532 want 796 199  got '796 199 | 1 2 ' ok ttft 2.3s cached 196608
+     q3 idx    5298 want 197 143  got '197 143 | 1 2 ' ok ttft 1.9s cached 196608
+     q4 idx     911 want 395 25  got '395 25 | 1 2 3' ok ttft 2.0s cached 196608
+     q5 idx    2677 want 793 280  got '793 280 | 1 2 ' ok ttft 1.9s cached 196608
+     q6 idx    4443 want 194 224  got '201 237 | 1 2 ' WRONG ttft 1.9s cached 196608
+     q7 idx      56 want 392 106  got '392 106 | 1 2 ' ok ttft 1.9s cached 196608
+     q8 idx    1822 want 790 50  got '790 50 | 1 2 3' ok ttft 1.9s cached 196608
+solo    400000 tokens  prompt 414056  lookup right 4/8  yield log lines +0  short-request TTFT during the read -
+     q1 idx    7919 want 598 6  got '605 19 | 1 2 3' WRONG ttft 43.6s cached 0
+     q2 idx    3531 want 789 186  got '751 8 | 1 2 3 ' WRONG ttft 3.6s cached 393216
+     q3 idx   11450 want 390 192  got 'Log SO400-1558' WRONG ttft 4.0s cached 393216
+     q4 idx    7062 want 581 61  got '581 61 | 1 2 3' ok ttft 3.3s cached 393216
+     q5 idx    2674 want 772 241  got '772 241 | 1 2 ' ok ttft 3.2s cached 393216
+     q6 idx   10593 want 373 247  got 'Log SO400-1558' WRONG ttft 3.2s cached 393216
+     q7 idx    6205 want 564 116  got '564 116 | 1 2 ' ok ttft 3.2s cached 393216
+     q8 idx    1817 want 755 296  got '755 296 | 1 2 ' ok ttft 3.8s cached 393216
+slot    400000 tokens  prompt 414056  lookup right 4/8  yield log lines +0  short-request TTFT during the read -
+     q1 idx    7919 want 598 6  got '605 19 | 1 2 3' WRONG ttft 44.0s cached 0
+     q2 idx    3531 want 789 186  got '789 186 | 1 2 ' ok ttft 3.2s cached 393216
+     q3 idx   11450 want 390 192  got 'Log SL400-1558' WRONG ttft 3.2s cached 393216
+     q4 idx    7062 want 581 61  got 'Log SL400-1558' WRONG ttft 3.2s cached 393216
+     q5 idx    2674 want 772 241  got '772 241 | 1 2 ' ok ttft 3.5s cached 393216
+     q6 idx   10593 want 373 247  got '373 247 | 1 2 ' ok ttft 3.3s cached 393216
+     q7 idx    6205 want 564 116  got '564 116 | 1 2 ' ok ttft 5.6s cached 393216
+     q8 idx    1817 want 755 296  got '762 296 | 1 2 ' WRONG ttft 4.3s cached 393216
+yield   400000 tokens  prompt 426365  lookup right 6/8  yield log lines +0  short-request TTFT during the read [3.0, 1.4, 1.6]
+     q1 idx    7919 want 598 6  got '605 19 | 1 2 3' WRONG ttft 49.0s cached 0
+     q2 idx    3531 want 789 186  got '789 186 | 1 2 ' ok ttft 0.9s cached 425984
+     q3 idx   11450 want 390 192  got 'Log YI400-1558' WRONG ttft 1.3s cached 425984
+     q4 idx    7062 want 581 61  got '581 61 | 1 2 3' ok ttft 1.0s cached 425984
+     q5 idx    2674 want 772 241  got '772 241 | 1 2 ' ok ttft 35.7s cached 425984
+     q6 idx   10593 want 373 247  got '373 247 | 1 2 ' ok ttft 1.3s cached 425984
+     q7 idx    6205 want 564 116  got '564 116 | 1 2 ' ok ttft 1.1s cached 425984
+     q8 idx    1817 want 755 296  got '755 296 | 1 2 ' ok ttft 0.9s cached 425984
+
+summary (lookup right):
+  solo    200000  6/8
+  slot    200000  4/8
+  yield   200000  6/8
+  solo    400000  4/8
+  slot    400000  4/8
+  yield   400000  6/8

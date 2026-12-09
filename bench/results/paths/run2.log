@@ -1,0 +1,18 @@
+pair PB  400000 tokens  lookup right 5/8
+     q1 idx    7919 want 598 6  got '605 19 | 1 2 3' WRONG ttft 44.6s cached 0
+     q2 idx    3531 want 789 186  got 'Log PB400-1605' WRONG ttft 66.6s cached 393216
+     q3 idx   11450 want 390 192  got '192 11 | 1 2 3' WRONG ttft 8.3s cached 393216
+     q4 idx    7062 want 581 61  got '581 61 | 1 2 3' ok ttft 46.0s cached 393216
+     q5 idx    2674 want 772 241  got '772 241 | 1 2 ' ok ttft 8.3s cached 393216
+     q6 idx   10593 want 373 247  got '373 247 | 1 2 ' ok ttft 3.5s cached 393216
+     q7 idx    6205 want 564 116  got '564 116 | 1 2 ' ok ttft 4.5s cached 393216
+     q8 idx    1817 want 755 296  got '755 296 | 1 2 ' ok ttft 3.7s cached 393216
+pair PA  400000 tokens  lookup right 6/8
+     q1 idx    7919 want 598 6  got '598 6 | 1 2 3 ' ok ttft 92.2s cached 0
+     q2 idx    3531 want 789 186  got '789 186 | 1 2 ' ok ttft 4.0s cached 393216
+     q3 idx   11450 want 390 192  got '390 192 | 1 2 ' ok ttft 4.2s cached 393216
+     q4 idx    7062 want 581 61  got 'To find the re' WRONG ttft 3.4s cached 393216
+     q5 idx    2674 want 772 241  got '772 241 | 1 2 ' ok ttft 37.6s cached 393216
+     q6 idx   10593 want 373 247  got '373 247 | 1 2 ' ok ttft 8.5s cached 393216
+     q7 idx    6205 want 564 116  got '564 116 | 1 2 ' ok ttft 7.6s cached 393216
+     q8 idx    1817 want 755 296  got '762 309 | 1 2 ' WRONG ttft 3.3s cached 393216
