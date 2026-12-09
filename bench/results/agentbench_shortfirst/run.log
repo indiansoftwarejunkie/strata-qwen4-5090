@@ -1,0 +1,136 @@
+== scenario A1A2C  (agents: ['A1', 'A2'], chat: True)  salt A1A2C6308
+  [   2.2s] chat    turn  1  prompt    6061  ttft   2.2s  ok
+  [   9.0s] chat    turn  2  prompt    6106  ttft   0.7s  ok
+  [  20.9s] chat    turn  3  prompt    6151  ttft   5.8s  ok
+  [  72.9s] A1 turn  1/20  prompt  414321  ttft  62.7s  decode 32 tok/s  WRONG
+  [  96.0s] chat    turn  4  prompt    6195  ttft  69.0s  ok
+  [  98.1s] A2 turn  1/20  prompt  414321  ttft  95.0s  decode 96 tok/s  WRONG
+  [  98.1s] A1 turn  2/20  prompt  414999  ttft  20.6s  decode 180 tok/s  WRONG
+  [ 102.5s] chat    turn  5  prompt    6239  ttft   0.5s  ok
+  [ 104.6s] A2 turn  2/20  prompt  414972  ttft   0.7s  decode 107 tok/s  ok
+  [ 104.6s] A1 turn  3/20  prompt  415649  ttft   1.8s  decode 182 tok/s  ok
+  [ 108.9s] chat    turn  6  prompt    6284  ttft   0.3s  ok
+  [ 111.1s] A2 turn  3/20  prompt  415623  ttft   0.7s  decode 107 tok/s  ok
+  [ 111.1s] A1 turn  4/20  prompt  416299  ttft   1.8s  decode 174 tok/s  ok
+  [ 115.4s] chat    turn  7  prompt    6329  ttft   0.4s  ok
+  [ 117.5s] A2 turn  4/20  prompt  416273  ttft   0.7s  decode 111 tok/s  ok
+  [ 117.5s] A1 turn  5/20  prompt  416945  ttft   1.7s  decode 184 tok/s  ok
+  [ 122.6s] chat    turn  8  prompt    6372  ttft   1.2s  ok
+  [ 124.0s] A2 turn  5/20  prompt  416919  ttft   0.7s  decode 105 tok/s  ok
+  [ 124.0s] A1 turn  6/20  prompt  417589  ttft   1.5s  decode 148 tok/s  ok
+  [ 129.0s] chat    turn  9  prompt    6416  ttft   0.3s  ok
+  [ 130.3s] A2 turn  6/20  prompt  417563  ttft   0.5s  decode 106 tok/s  ok
+  [ 130.4s] A1 turn  7/20  prompt  418232  ttft   1.4s  decode 152 tok/s  ok
+  [ 135.4s] chat    turn 10  prompt    6460  ttft   0.3s  ok
+  [ 136.7s] A2 turn  7/20  prompt  418206  ttft   0.5s  decode 106 tok/s  WRONG
+  [ 136.7s] A1 turn  8/20  prompt  418878  ttft   1.3s  decode 152 tok/s  ok
+  [ 141.8s] chat    turn 11  prompt    6503  ttft   0.3s  ok
+  [ 143.0s] A2 turn  8/20  prompt  418852  ttft   0.5s  decode 106 tok/s  ok
+  [ 143.0s] A1 turn  9/20  prompt  419528  ttft   1.3s  decode 152 tok/s  ok
+  [ 148.2s] chat    turn 12  prompt    6546  ttft   0.3s  ok
+  [ 149.3s] A2 turn  9/20  prompt  419502  ttft   0.5s  decode 107 tok/s  ok
+  [ 149.3s] A1 turn 10/20  prompt  420203  ttft   1.3s  decode 152 tok/s  ok
+  [ 154.5s] chat    turn 13  prompt    6590  ttft   0.3s  ok
+  [ 155.6s] A2 turn 10/20  prompt  420177  ttft   0.5s  decode 108 tok/s  ok
+  [ 155.6s] A1 turn 11/20  prompt  420877  ttft   1.3s  decode 152 tok/s  ok
+  [ 160.9s] chat    turn 14  prompt    6635  ttft   0.3s  ok
+  [ 161.9s] A2 turn 11/20  prompt  420851  ttft   0.5s  decode 107 tok/s  WRONG
+  [ 161.9s] A1 turn 12/20  prompt  421551  ttft   1.3s  decode 151 tok/s  ok
+  [ 167.3s] chat    turn 15  prompt    6679  ttft   0.3s  ok
+  [ 168.2s] A2 turn 12/20  prompt  421525  ttft   0.5s  decode 107 tok/s  ok
+  [ 168.2s] A1 turn 13/20  prompt  422218  ttft   1.3s  decode 152 tok/s  ok
+  [ 173.7s] chat    turn 16  prompt    6723  ttft   0.3s  ok
+  [ 174.5s] A2 turn 13/20  prompt  422192  ttft   0.5s  decode 107 tok/s  WRONG
+  [ 174.5s] A1 turn 14/20  prompt  422885  ttft   1.3s  decode 151 tok/s  ok
+  [ 180.1s] chat    turn 17  prompt    6768  ttft   0.3s  ok
+  [ 180.8s] A2 turn 14/20  prompt  422859  ttft   0.5s  decode 107 tok/s  ok
+  [ 180.9s] A1 turn 15/20  prompt  423554  ttft   1.3s  decode 152 tok/s  ok
+  [ 186.5s] chat    turn 18  prompt    6811  ttft   0.3s  ok
+  [ 187.1s] A2 turn 15/20  prompt  423528  ttft   0.5s  decode 106 tok/s  ok
+  [ 187.2s] A1 turn 16/20  prompt  424228  ttft   1.3s  decode 150 tok/s  WRONG
+  [ 192.8s] chat    turn 19  prompt    6855  ttft   0.3s  ok
+  [ 193.5s] A2 turn 16/20  prompt  424202  ttft   0.5s  decode 107 tok/s  WRONG
+  [ 193.5s] A1 turn 17/20  prompt  424903  ttft   1.3s  decode 152 tok/s  ok
+  [ 199.2s] chat    turn 20  prompt    6900  ttft   0.3s  ok
+  [ 199.8s] A2 turn 17/20  prompt  424877  ttft   0.5s  decode 107 tok/s  ok
+  [ 199.8s] A1 turn 18/20  prompt  425578  ttft   1.3s  decode 151 tok/s  ok
+  [ 205.6s] chat    turn 21  prompt    6944  ttft   0.3s  ok
+  [ 206.1s] A2 turn 18/20  prompt  425552  ttft   0.5s  decode 106 tok/s  ok
+  [ 206.1s] A1 turn 19/20  prompt  426253  ttft   1.3s  decode 150 tok/s  ok
+  [ 212.0s] chat    turn 22  prompt    6986  ttft   0.3s  ok
+  [ 212.4s] A2 turn 19/20  prompt  426227  ttft   0.5s  decode 106 tok/s  ok
+  [ 212.5s] A1 turn 20/20  prompt  426927  ttft   1.3s  decode 150 tok/s  ok
+  [ 216.4s] A2 turn 20/20  prompt  426901  ttft   0.5s  decode 696 tok/s  ok
+  -> A1A2C done in 216s: overall 56 tok/s over the wall time
+== scenario A1A2C  (agents: ['A1', 'A2'], chat: True)  salt A1A2C6565
+  [   0.9s] chat    turn  1  prompt    6061  ttft   0.8s  ok
+  [   9.6s] chat    turn  2  prompt    6106  ttft   2.6s  ok
+  [  16.4s] chat    turn  3  prompt    6151  ttft   0.8s  ok
+  [  49.3s] chat    turn  4  prompt    6195  ttft  26.8s  ok
+  [  56.9s] chat    turn  5  prompt    6239  ttft   1.6s  ok
+  [  60.8s] A1 turn  1/20  prompt  414321  ttft  45.2s  decode 19 tok/s  WRONG
+  [  94.1s] chat    turn  6  prompt    6284  ttft  31.0s  ok
+  [  96.1s] A2 turn  1/20  prompt  414321  ttft  93.0s  decode 96 tok/s  WRONG
+  [  96.2s] A1 turn  2/20  prompt  414972  ttft  30.7s  decode 181 tok/s  WRONG
+  [ 101.4s] chat    turn  7  prompt    6329  ttft   1.2s  ok
+  [ 102.8s] A2 turn  2/20  prompt  414972  ttft   0.6s  decode 100 tok/s  WRONG
+  [ 102.8s] A1 turn  3/20  prompt  415626  ttft   1.5s  decode 139 tok/s  WRONG
+  [ 107.8s] chat    turn  8  prompt    6372  ttft   0.3s  ok
+  [ 109.1s] A2 turn  3/20  prompt  415626  ttft   0.5s  decode 109 tok/s  WRONG
+  [ 109.1s] A1 turn  4/20  prompt  416279  ttft   1.3s  decode 153 tok/s  WRONG
+  [ 114.1s] chat    turn  9  prompt    6416  ttft   0.3s  ok
+  [ 115.3s] A2 turn  4/20  prompt  416279  ttft   0.5s  decode 109 tok/s  WRONG
+  [ 115.4s] A1 turn  5/20  prompt  416928  ttft   1.3s  decode 153 tok/s  WRONG
+  [ 120.5s] chat    turn 10  prompt    6460  ttft   0.3s  ok
+  [ 121.6s] A2 turn  5/20  prompt  416928  ttft   0.5s  decode 109 tok/s  WRONG
+  [ 121.7s] A1 turn  6/20  prompt  417575  ttft   1.3s  decode 153 tok/s  WRONG
+  [ 126.9s] chat    turn 11  prompt    6503  ttft   0.3s  ok
+  [ 127.9s] A2 turn  6/20  prompt  417575  ttft   0.5s  decode 109 tok/s  WRONG
+  [ 127.9s] A1 turn  7/20  prompt  418221  ttft   1.3s  decode 153 tok/s  WRONG
+  [ 133.3s] chat    turn 12  prompt    6546  ttft   0.3s  ok
+  [ 134.1s] A2 turn  7/20  prompt  418221  ttft   0.5s  decode 109 tok/s  WRONG
+  [ 134.2s] A1 turn  8/20  prompt  418870  ttft   1.3s  decode 153 tok/s  WRONG
+  [ 139.6s] chat    turn 13  prompt    6590  ttft   0.3s  ok
+  [ 140.4s] A2 turn  8/20  prompt  418870  ttft   0.5s  decode 109 tok/s  WRONG
+  [ 140.5s] A1 turn  9/20  prompt  419523  ttft   1.3s  decode 152 tok/s  WRONG
+  [ 146.0s] chat    turn 14  prompt    6635  ttft   0.3s  ok
+  [ 146.7s] A2 turn  9/20  prompt  419523  ttft   0.5s  decode 109 tok/s  WRONG
+  [ 146.8s] A1 turn 10/20  prompt  420201  ttft   1.3s  decode 153 tok/s  WRONG
+  [ 152.4s] chat    turn 15  prompt    6679  ttft   0.3s  ok
+  [ 153.0s] A2 turn 10/20  prompt  420201  ttft   0.5s  decode 109 tok/s  WRONG
+  [ 153.0s] A1 turn 11/20  prompt  420878  ttft   1.3s  decode 153 tok/s  WRONG
+  [ 158.8s] chat    turn 16  prompt    6723  ttft   0.3s  ok
+  [ 159.3s] A2 turn 11/20  prompt  420878  ttft   0.5s  decode 108 tok/s  WRONG
+  [ 159.3s] A1 turn 12/20  prompt  421555  ttft   1.3s  decode 152 tok/s  WRONG
+  [ 165.1s] chat    turn 17  prompt    6768  ttft   0.3s  ok
+  [ 165.6s] A2 turn 12/20  prompt  421555  ttft   0.5s  decode 108 tok/s  WRONG
+  [ 165.6s] A1 turn 13/20  prompt  422225  ttft   1.3s  decode 152 tok/s  WRONG
+  [ 171.5s] chat    turn 18  prompt    6811  ttft   0.3s  ok
+  [ 171.9s] A2 turn 13/20  prompt  422225  ttft   0.5s  decode 109 tok/s  WRONG
+  [ 171.9s] A1 turn 14/20  prompt  422895  ttft   1.3s  decode 152 tok/s  WRONG
+  [ 177.9s] chat    turn 19  prompt    6855  ttft   0.3s  ok
+  [ 178.1s] A2 turn 14/20  prompt  422895  ttft   0.5s  decode 109 tok/s  WRONG
+  [ 178.2s] A1 turn 15/20  prompt  423567  ttft   1.3s  decode 153 tok/s  WRONG
+  [ 184.2s] chat    turn 20  prompt    6900  ttft   0.3s  ok
+  [ 184.4s] A2 turn 15/20  prompt  423567  ttft   0.5s  decode 109 tok/s  WRONG
+  [ 184.4s] A1 turn 16/20  prompt  424244  ttft   1.3s  decode 152 tok/s  WRONG
+  [ 190.6s] chat    turn 21  prompt    6944  ttft   0.3s  ok
+  [ 190.7s] A2 turn 16/20  prompt  424244  ttft   0.5s  decode 109 tok/s  WRONG
+  [ 190.7s] A1 turn 17/20  prompt  424921  ttft   1.3s  decode 153 tok/s  WRONG
+  [ 197.0s] chat    turn 22  prompt    6986  ttft   0.3s  ok
+  [ 197.0s] A2 turn 17/20  prompt  424921  ttft   0.5s  decode 108 tok/s  WRONG
+  [ 197.0s] A1 turn 18/20  prompt  425599  ttft   1.3s  decode 152 tok/s  WRONG
+  [ 203.0s] A2 turn 18/20  prompt  425599  ttft   0.5s  decode 123 tok/s  WRONG
+  [ 203.3s] A1 turn 19/20  prompt  426277  ttft   1.3s  decode 152 tok/s  WRONG
+  [ 203.3s] chat    turn 23  prompt    7030  ttft   0.3s  ok
+  [ 208.9s] A2 turn 19/20  prompt  426277  ttft   0.5s  decode 122 tok/s  WRONG
+  [ 209.0s] A1 turn 20/20  prompt  426954  ttft   1.0s  decode 181 tok/s  WRONG
+  [ 209.7s] chat    turn 24  prompt    7074  ttft   0.3s  ok
+  [ 212.9s] A2 turn 20/20  prompt  426954  ttft   0.5s  decode 692 tok/s  WRONG
+  -> A1A2C done in 213s: overall 58 tok/s over the wall time
+
+| scenario | wall | agents (total time) | per-agent decode tok/s (median) | later-turn TTFT median | chat TTFT p50 / p95 / max | overall tok/s (wall) | tok/s while decoding | decodes in parallel |
+|---|---|---|---|---|---|---|---|---|
+| A1A2C | 216s | A1 212s / A2 216s | A1 152 / A2 107 | A1 1.34s / A2 0.50s | 0.30 / 5.82 / 69.03 s | 56 | 188 | 1.57 |
+| A1A2C | 213s | A1 209s / A2 213s | A1 153 / A2 109 | A1 1.30s / A2 0.50s | 0.29 / 26.82 / 31.05 s | 58 | 175 | 1.54 |
+BENCH_DONE

@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+hf/
+/results/
+logs-*.txt
+*.gguf
+*.bin
+.venv/

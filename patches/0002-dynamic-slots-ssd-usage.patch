@@ -1,0 +1,1453 @@
+diff --git a/engine/include/strata/core/layer.hpp b/engine/include/strata/core/layer.hpp
+index faee28a80..20b431b4c 100644
+--- a/engine/include/strata/core/layer.hpp
++++ b/engine/include/strata/core/layer.hpp
+@@ -308,6 +308,14 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
+ /// Physical bytes the elastic pools hold, and what all of them would at the full context.
+ uint64_t qsa_kv_elastic_mapped_bytes();
+ uint64_t qsa_kv_elastic_full_bytes();
++/// One state's own elastic pool (--slot-elastic): cells mapped now (-1: the state is not elastic), the chunks `cells` more would
++/// map, grow it (new VRAM) / shrink it (chunks go back to the driver), and its mapped bytes.
++int64_t qsa_state_elastic_cells(const QsaState& st);
++int64_t qsa_state_elastic_need(const QsaState& st, int64_t cells);
++bool qsa_state_elastic_grow(const QsaState& st, int64_t cells);
++int64_t qsa_state_elastic_shrink(const QsaState& st, int64_t cells);
++uint64_t qsa_state_elastic_mapped_bytes(const QsaState& st);
++uint64_t qsa_state_elastic_full_bytes(const QsaState& st);   ///< the state's whole address range (what it would hold fully mapped)
+ int64_t qsa_kv_resident();
+ /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
+ /// in whole blocks) must fit at once, with room to spare.
+diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
+index caa28b29e..0a7fb8ce7 100644
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -728,6 +728,52 @@ uint64_t qsa_kv_elastic_full_bytes() {
+     for (const auto& p : g_pools) n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
+     return n;
+ }
++
++// ---- one state's own pool (--slot-elastic): a batch slot grows and shrinks on its own, the others untouched.  `st.kv_elastic`
++// indexes g_pools; a state that is not elastic reports -1 / 0 and does nothing.
++int64_t qsa_state_elastic_cells(const QsaState& st) {
++    if (st.kv_elastic < 0 || (size_t) st.kv_elastic >= g_pools.size()) return -1;
++    const ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
++    return pool_slots_mapped(p) * p.page_size;
++}
++int64_t qsa_state_elastic_need(const QsaState& st, int64_t cells) {
++    if (st.kv_elastic < 0 || (size_t) st.kv_elastic >= g_pools.size()) return 0;
++    const uint64_t G = strata::core::vmm_granularity();
++    const ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
++    const int64_t slots = pool_slots(p, cells);
++    int64_t n = 0;
++    for (size_t a = 0; a < p.off.size(); ++a) {
++        const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
++        for (int64_t c = c0; c < c1; ++c) n += !p.range.mapped(c);
++    }
++    return n;
++}
++bool qsa_state_elastic_grow(const QsaState& st, int64_t cells) {
++    if (st.kv_elastic < 0 || (size_t) st.kv_elastic >= g_pools.size()) return true;
++    return pool_grow(*g_pools[(size_t) st.kv_elastic], cells, [] { return (strata::core::VmmChunk) 0; });
++}
++int64_t qsa_state_elastic_shrink(const QsaState& st, int64_t cells) {
++    if (st.kv_elastic < 0 || (size_t) st.kv_elastic >= g_pools.size()) return 0;
++    const uint64_t G = strata::core::vmm_granularity();
++    ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
++    const int64_t slots = pool_slots(p, cells);
++    int64_t n = 0;
++    for (size_t a = 0; a < p.off.size(); ++a) {
++        const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
++        const int64_t end = a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
++        for (int64_t c = c1; c < end; ++c)
++            if (const strata::core::VmmChunk h = p.range.unmap(c)) { strata::core::vmm_chunk_free(h); ++n; }
++    }
++    return n;
++}
++uint64_t qsa_state_elastic_full_bytes(const QsaState& st) {
++    if (st.kv_elastic < 0 || (size_t) st.kv_elastic >= g_pools.size()) return 0;
++    return (uint64_t) g_pools[(size_t) st.kv_elastic]->range.chunks() * strata::core::vmm_granularity();
++}
++uint64_t qsa_state_elastic_mapped_bytes(const QsaState& st) {
++    if (st.kv_elastic < 0 || (size_t) st.kv_elastic >= g_pools.size()) return 0;
++    return (uint64_t) g_pools[(size_t) st.kv_elastic]->range.mapped_count() * strata::core::vmm_granularity();
++}
+ namespace {
+ 
+ /// How one state holds its K/V: `mode` as in QsaState::kv_mode, `slots` VRAM pages of `pages` logical ones.
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 4b4ca89ca..b65cc9e98 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -4679,7 +4679,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string&
+     }
+     for (SessionState* x : slots) {
+         if (x == nullptr || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
+-            x->max_cells != ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
++            // --slot-ctx: a slot may be carved for a smaller context than the stage's own (its scratch rows are sized by the stage's
++            // max_cells, the largest); never a larger one
++            x->max_cells > ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
+             err = "verify: a slot's session is not carved like the stage's own (layer range, context)";
+             return false;
+         }
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 518454255..c654043a3 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1023,6 +1023,11 @@ struct Options {
+     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
+     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
+     int batch = 0;
++    bool slot_elastic = false;         ///< --slot-elastic: batch slots keep their K/V in elastic (VMM) pools: address space for --slot-ctx / --max-context, memory mapped as requests need it
++    int64_t slot_elastic_max = 0;      ///< --slot-elastic-max N: with --slot-elastic, only slots of capacity <= N are elastic (VRAM, mapped on demand); larger ones stream from RAM (--kv-resident). 0: all elastic
++    int64_t slot_init_cells = 4096;    ///< --slot-init-cells N: cells an elastic slot has mapped when idle
++    int64_t slot_reserve_mib = 1536;   ///< --slot-reserve-mib N: free VRAM an elastic slot's growth must leave
++    std::vector<int64_t> slot_ctx;     ///< --slot-ctx a,b,c: each batch slot's own context capacity (cells); slots beyond the list, and 0, use --max-context
+     /// The --batch slots in this many groups pipelined through the stages of a layer split (stage k
+     /// runs one group while stage k+1 runs another).  1 = every slot in one window, stage after stage.
+     int batch_groups = 1;
+@@ -4161,6 +4166,20 @@ int main(int argc, char** argv) {
+         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
+         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
+         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
++        else if (a == "--slot-elastic") o.slot_elastic = true;
++        else if (a == "--slot-elastic-max") o.slot_elastic_max = std::max<int64_t>(0, std::atoll(next("--slot-elastic-max")));
++        else if (a == "--slot-init-cells") o.slot_init_cells = std::max<int64_t>(256, std::atoll(next("--slot-init-cells")));
++        else if (a == "--slot-reserve-mib") o.slot_reserve_mib = std::max<int64_t>(0, std::atoll(next("--slot-reserve-mib")));
++        else if (a == "--slot-ctx") {   // per-slot context capacities, e.g. 524288,131072,32768
++            const std::string sc = next("--slot-ctx");
++            o.slot_ctx.clear();
++            for (size_t i = 0; i < sc.size();) {
++                size_t j = sc.find(',', i);
++                if (j == std::string::npos) j = sc.size();
++                o.slot_ctx.push_back(std::atoll(sc.substr(i, j - i).c_str()));
++                i = j + 1;
++            }
++        }
+         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
+         else if (a == "--batch-groups") {
+             const char* bgv = next("--batch-groups");
+@@ -8078,6 +8097,12 @@ int main(int argc, char** argv) {
+         return n;
+     };
+     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
++    std::vector<int64_t> bslot_cap;   // each slot's context capacity (cells); slot b's session is carved for this, not --max-context
++    auto slot_cap_of = [&](int b) -> int64_t {
++        const int64_t c = (b >= 0 && (size_t) b < o.slot_ctx.size()) ? o.slot_ctx[(size_t) b] : 0;
++        return c > 0 ? std::min<int64_t>(c, o.max_context) : o.max_context;
++    };
++    if (!o.slot_ctx.empty() && o.batch < (int) o.slot_ctx.size()) o.batch = (int) o.slot_ctx.size();   // --slot-ctx names the slots
+     if (o.batch != 0) {
+         const int cap = strata::kernels::kVerifyMaxT;
+         const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
+@@ -8188,7 +8213,7 @@ int main(int argc, char** argv) {
+                 }
+             }
+         }
+-        uint64_t bytes0 = 0;
++        uint64_t bytes0 = 0, slots_bytes_sum = 0;
+         for (size_t k = 0; k < bslot_ss.size(); ++k) {
+             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
+@@ -8199,7 +8224,20 @@ int main(int argc, char** argv) {
+             for (int b = 0; b < fit; ++b) {
+                 auto u = std::make_unique<strata::core::SessionState>();
+                 void* buf = nullptr;
+-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
++                const int64_t cap_b = slot_cap_of(b);
++                // --slot-elastic: this slot's K/V pools are VMM ranges mapped only for slot_init_cells (the session's other state is carved as usual)
++                struct ElasticScope {
++                    bool on, prev_el = false; int64_t prev_res = 0;
++                    ElasticScope(bool want, int64_t init) : on(want) {
++                        if (!on) return;
++                        prev_el = strata::core::qsa_kv_elastic(); prev_res = strata::core::qsa_kv_resident();
++                        strata::core::qsa_set_kv_elastic(true, init); strata::core::qsa_set_kv_resident(0);
++                    }
++                    ~ElasticScope() { if (!on) return; strata::core::qsa_set_kv_elastic(prev_el, 0); strata::core::qsa_set_kv_resident(prev_res); }
++                } elastic_scope(o.slot_elastic && strata::core::vmm_available() && (o.slot_elastic_max <= 0 || cap_b <= o.slot_elastic_max), o.slot_init_cells);
++                const uint64_t bytes = strata::core::session_bytes(g, cap_b, K, lo, hi);   // (shadows the full-size figure: this slot's own)
++                if (k == 0) slots_bytes_sum += bytes;
++                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, cap_b, K, buf, *u, lo, hi) == 0) {
+                     cudaGetLastError();
+                     if (buf != nullptr) cudaFree(buf);
+                     size_t fb = 0, tb = 0;
+@@ -8220,10 +8258,12 @@ int main(int argc, char** argv) {
+                          (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
+         }
+         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
++        for (int b = 0; b < fit; ++b) bslot_cap.push_back(slot_cap_of(b));
+         if (fit < 2) {
+             std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two slot sessions fit (a smaller "
+                                  "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
+             bslot_ss.clear();
++            bslot_cap.clear();
+             o.batch = 0;
+         } else {
+             const int n = slots_in_windows(fit);   // (the slots that fit are held to kVerifyMaxT rows per group too)
+@@ -8231,6 +8271,7 @@ int main(int argc, char** argv) {
+                 std::fprintf(stderr, "strata generate: WARNING: --batch: %d slot sessions fit, and a batch window holds "
+                                      "at most %d rows, so %d slots\n", fit, (int) strata::kernels::kVerifyMaxT, n);
+                 for (auto& v : bslot_ss) v.resize((size_t) n);
++                bslot_cap.resize((size_t) n);
+                 fit = n;
+             }
+             o.batch = fit;
+@@ -8239,7 +8280,12 @@ int main(int argc, char** argv) {
+             // the sessions' VRAM is the expert cache's: say what it costs (docs/BATCHING.md has the measured trade)
+             std::fprintf(stderr, "strata generate: --batch %d: the slot sessions take %.2f GiB of VRAM on CUDA0 that the "
+                                  "expert cache would otherwise hold\n", o.batch,
+-                         (double) bytes0 * o.batch / 1073741824.0);
++                         (double) slots_bytes_sum / 1073741824.0);
++            if (!o.slot_ctx.empty()) {
++                std::string cs;
++                for (size_t b = 0; b < bslot_cap.size(); ++b) cs += (b ? "," : "") + std::to_string(bslot_cap[b]);
++                std::fprintf(stderr, "strata generate: --slot-ctx: slot capacities %s (cells)\n", cs.c_str());
++            }
+         }
+     }
+ 
+@@ -16361,7 +16407,36 @@ int main(int argc, char** argv) {
+                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
+                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
+                                        " batch_groups=" + std::to_string(o.batch_groups) +
+-                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "");
++                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0) +
++                                       [&] {
++                                           if (!o.slot_elastic || bslot_ss.empty() || bslot_ss[0].empty()) return std::string();
++                                           uint64_t full = 0; int64_t mapped_cells = INT64_MAX; size_t el0 = 0;
++                                           for (size_t b = 0; b < bslot_ss[0].size(); ++b) {   // the first elastic slot sets the cell size
++                                               bool el = false;
++                                               const auto& s = *bslot_ss[0][b];
++                                               for (int64_t j = 0; j < s.qsa_alloc; ++j) el = el || strata::core::qsa_state_elastic_cells(s.qsa_states[s.qsa_ord0 + j]) >= 0;
++                                               if (el) { el0 = b; break; }
++                                           }
++                                           for (size_t k = 0; k < bslot_ss.size(); ++k) {
++                                               const auto& s = *bslot_ss[k][el0];
++                                               for (int64_t j = 0; j < s.qsa_alloc; ++j) {
++                                                   full += strata::core::qsa_state_elastic_full_bytes(s.qsa_states[s.qsa_ord0 + j]);
++                                                   const int64_t c = strata::core::qsa_state_elastic_cells(s.qsa_states[s.qsa_ord0 + j]);
++                                                   if (c >= 0) mapped_cells = std::min(mapped_cells, c);
++                                               }
++                                           }
++                                           size_t fb = 0, tb = 0; cudaMemGetInfo(&fb, &tb);
++                                           const double cell_bytes = (double) full / (double) std::max<int64_t>(bslot_cap.empty() ? 1 : bslot_cap[el0], 1);
++                                           const double room = (double) fb - (double) (o.slot_reserve_mib << 20);
++                                           return " slot_elastic=1 slot_init_cells=" + std::to_string((long long) mapped_cells) +
++                                                  " slot_pool_cells=" + std::to_string((long long) (room > 0 && cell_bytes > 0 ? room / cell_bytes : 0)) +
++                                                  " slot_cell_bytes=" + std::to_string((long long) cell_bytes) +
++                                                  [&] { std::string ks; for (size_t b = 0; b < bslot_ss[0].size(); ++b) { bool el = false; const auto& s = *bslot_ss[0][b];
++                                                            for (int64_t j = 0; j < s.qsa_alloc; ++j) el = el || strata::core::qsa_state_elastic_cells(s.qsa_states[s.qsa_ord0 + j]) >= 0;
++                                                            ks += (b ? "," : "") + std::string(el ? "1" : "0"); } return " slot_kinds=" + ks; }();
++                                       }() +
++                                       [&] { std::string cs; for (size_t b = 0; b < bslot_cap.size(); ++b) cs += (b ? "," : "") + std::to_string(bslot_cap[b]);
++                                             return cs.empty() ? std::string() : " batch_slot_ctx=" + cs; }()).c_str() : "");
+             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
+                 auto& M = strata::core::manifest::instance();
+                 M.engine("version", STRATA_VERSION);
+@@ -16896,6 +16971,8 @@ int main(int argc, char** argv) {
+             Clock::time_point t_round;     ///< its last verdict
+             uint64_t caps = 0;             ///< Verifier::graphs_made() then (a round across a capture is not timed)
+             int64_t p = 0;                 ///< its position
++            int64_t cap = 0;               ///< its session's context capacity (--slot-ctx; else --max-context): the slot's length limits use it
++            void reset_keep_cap() { const int64_t c = cap; *this = BSlot{}; cap = c; }   // a fresh slot state; the session's capacity stays
+             int64_t produced = 0, max_new = 0;
+             int64_t drafts_off = 0, drafts_acc = 0;   ///< --batch-mtp: the proposals its windows checked / kept since the admission (BDONE's drafts=, #5890)
+             strata::core::SlotHold hold;   ///< GEN / BGEN hold=N:ID (the server's thinking budget): the slot ends with BDONE "hold" after N emitted tokens unless ID came first
+@@ -16937,6 +17014,56 @@ int main(int argc, char** argv) {
+             double rd_ms = 0.0;
+         };
+         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
++        for (size_t b = 0; b < bs.size(); ++b) bs[b].cap = b < bslot_cap.size() ? bslot_cap[b] : (int64_t) o.max_context;
++        // --slot-elastic: what slot b has mapped now, in cells (the smallest over its elastic K/V states); INT64_MAX: not elastic
++        auto slot_mapped_cells = [&](int b) -> int64_t {
++            int64_t m = INT64_MAX;
++            for (size_t k = 0; k < bslot_ss.size(); ++k) {
++                const strata::core::SessionState& s = *bslot_ss[k][(size_t) b];
++                for (int64_t j = 0; j < s.qsa_alloc; ++j) {
++                    const int64_t c = strata::core::qsa_state_elastic_cells(s.qsa_states[s.qsa_ord0 + j]);
++                    if (c >= 0) m = std::min(m, c);
++                }
++            }
++            return m;
++        };
++        if (o.slot_elastic)
++            for (size_t b = 0; b < bs.size(); ++b) bs[b].cap = std::min<int64_t>(bs[b].cap, slot_mapped_cells((int) b));
++        // Map enough of slot b's K/V for `cells` (rounded up to 8192): from new VRAM only, and only if that leaves slot_reserve_mib free.
++        // The slot's length limit follows what is mapped.  False + `err`: nothing changed for the caller to undo.
++        auto slot_ensure_cells = [&](int b, int64_t cells, std::string& err) -> bool {
++            if (!o.slot_elastic) return true;
++            cells = std::min<int64_t>(((cells + 8191) / 8192) * 8192, bslot_cap[(size_t) b]);
++            if (cells <= bs[(size_t) b].cap && slot_mapped_cells(b) >= cells) return true;
++            int64_t need = 0;
++            for (size_t k = 0; k < bslot_ss.size(); ++k) {
++                const strata::core::SessionState& s = *bslot_ss[k][(size_t) b];
++                for (int64_t j = 0; j < s.qsa_alloc; ++j) need += strata::core::qsa_state_elastic_need(s.qsa_states[s.qsa_ord0 + j], cells);
++            }
++            if (need > 0) {
++                size_t fb = 0, tb = 0;
++                cudaMemGetInfo(&fb, &tb);
++                const uint64_t bytes = (uint64_t) need * strata::core::vmm_granularity();
++                if ((uint64_t) fb < bytes + ((uint64_t) o.slot_reserve_mib << 20)) {
++                    char m[220];
++                    std::snprintf(m, sizeof m, "not enough free VRAM: %lld cells need %.2f GiB, %.2f GiB are free and %lld MiB stay reserved",
++                                  (long long) cells, (double) bytes / 1073741824.0, (double) fb / 1073741824.0, (long long) o.slot_reserve_mib);
++                    err = m;
++                    return false;
++                }
++                for (size_t k = 0; k < bslot_ss.size(); ++k) {
++                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
++                    const strata::core::SessionState& s = *bslot_ss[k][(size_t) b];
++                    for (int64_t j = 0; j < s.qsa_alloc; ++j)
++                        if (!strata::core::qsa_state_elastic_grow(s.qsa_states[s.qsa_ord0 + j], cells)) { err = "mapping the slot's K/V failed"; return false; }
++                }
++                if (cudaDeviceSynchronize() != cudaSuccess) { err = "mapping the slot's K/V: device sync failed"; return false; }
++            }
++            bs[(size_t) b].cap = std::min<int64_t>(slot_mapped_cells(b), bslot_cap[(size_t) b]);
++            std::fprintf(stderr, "strata serve: slot %d K/V mapped for %lld cells (%.2f GiB mapped by this slot)\n", b, (long long) bs[(size_t) b].cap,
++                         [&] { uint64_t t = 0; for (size_t k = 0; k < bslot_ss.size(); ++k) { const auto& s = *bslot_ss[k][(size_t) b]; for (int64_t j = 0; j < s.qsa_alloc; ++j) t += strata::core::qsa_state_elastic_mapped_bytes(s.qsa_states[s.qsa_ord0 + j]); } return (double) t / 1073741824.0; }());
++            return true;
++        };
+         // STRATA_BATCH_DF2_DEFER=0: every round drafts for every slot, spare rows or not (the first measurement's behaviour, for the A/B)
+         // STRATA_BATCH_DF2_CONF=P (default: --draft-conf, else 0.35; 0 off): a slot's draft rows stop where the product of the selector's probabilities falls below P;
+         // STRATA_BATCH_DF2_MAXX=N: at most N draft rows a slot and window (default kDrafts)
+@@ -17272,7 +17399,7 @@ int main(int argc, char** argv) {
+                     int want = spare / nact + (k < spare % nact ? 1 : 0);
+                     want = std::min(want, (int) strata::core::Dflash2Drafter::kDrafts);
+                     want = std::min<int>(want, (int) std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1));
+-                    want = std::min<int>(want, (int) std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
++                    want = std::min<int>(want, (int) std::max<int64_t>(0, q.cap - q.p - 2));
+                     want = std::min(want, df2_cap);
+                     if (q.draft_ready && df2_conf > 0.0) {   // a draft row is worth its cost where the chain so far is likely: the product of the selector's probabilities
+                         double chain = 1.0;
+@@ -17404,7 +17531,7 @@ int main(int argc, char** argv) {
+                 int kp = 1;   // the proposals the target picked, in order: row j + 1 stands when the target's pick after row j is its token and nothing ended
+                 while (batch_mtp && kp < nrow[a] && outb[i + kp - 1] == tok[i + kp] && !sl.stop &&
+                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + kp - 1]) == o.eos_ids.end() &&
+-                       sl.produced + kp + 1 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + kp + 2 <= o.max_context)
++                       sl.produced + kp + 1 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + kp + 2 <= sl.cap)
+                     ++kp;
+                 keep[b] = kp;
+             }
+@@ -17466,7 +17593,7 @@ int main(int argc, char** argv) {
+                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
+-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
++                                    : sl.p + 2 > sl.cap ? "length" : nullptr;
+                     if (fin != nullptr) {
+                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+@@ -17830,7 +17957,7 @@ int main(int argc, char** argv) {
+                 if (sl.fly > 0 && (left < 0 || sl.stop || (sl.rd_ck >= 0 && p1 >= sl.rd_ck))) return 0;
+                 // (cap: the rows a window may hold for this slot, its first one included)
+                 auto rd_rows = [&](int cap) -> int {
+-                    int64_t f = std::min<int64_t>((int64_t) cap - 1, std::min<int64_t>(left, (int64_t) o.max_context - p1 - 2));
++                    int64_t f = std::min<int64_t>((int64_t) cap - 1, std::min<int64_t>(left, sl.cap - p1 - 2));
+                     if (sl.pen_n > 0) f = std::min<int64_t>(f, left - 1);
+                     if (sl.rd_ck > p1) f = std::min<int64_t>(f, sl.rd_ck - p1 - 1);
+                     return (int) std::max<int64_t>(0, f);
+@@ -17846,7 +17973,7 @@ int main(int argc, char** argv) {
+             if (dr < 0) return -1;
+             const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
+                 pmtp_rows_per_slot - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
+-                                                          o.max_context - sl.p - 2)));
++                                                          sl.cap - sl.p - 2)));
+             const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
+             if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
+                 sl.lk_at = sl.p;
+@@ -18059,7 +18186,7 @@ int main(int argc, char** argv) {
+                     ++bt_rows;
+                     ++pipe_rows;
+                     const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+-                                    : sl.p + 1 > o.max_context ? "length" : nullptr;
++                                    : sl.p + 1 > sl.cap ? "length" : nullptr;
+                     if (fin != nullptr) {
+                         ends(fin);
+                         continue;
+@@ -18077,7 +18204,7 @@ int main(int argc, char** argv) {
+                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
+                     const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
+-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
++                                    : sl.p + 2 > sl.cap ? "length" : nullptr;
+                     sl.ids.push_back(G.tok[blk.f + j]);
+                     if (fin != nullptr) {
+                         ends(fin);
+@@ -18096,7 +18223,7 @@ int main(int argc, char** argv) {
+                 // (it ended: no more drafts for it.  STRATA_SLOT_READ: its drafter still catches up on the rows this
+                 // window kept, so the conversation's next turn - read in this slot - finds every cell of the draft
+                 // layer's K/V; not at the context's end, where the chain's step would have no cell)
+-                if (!sl.active && !(slot_read && blk.ended && G.pos[blk.f] + blk.n + 2 <= o.max_context)) continue;
++                if (!sl.active && !(slot_read && blk.ended && G.pos[blk.f] + blk.n + 2 <= sl.cap)) continue;
+                 const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
+                 sl.draft_ready = false;
+                 // row t pairs with the token at the next position: the window's picks, or - prompt rows - the prompt's
+@@ -18231,7 +18358,7 @@ int main(int argc, char** argv) {
+                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
+-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
++                                    : sl.p + 2 > sl.cap ? "length" : nullptr;
+                     sl.ids.push_back(sl.x);
+                     if (fin != nullptr) {
+                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+@@ -18369,7 +18496,7 @@ int main(int argc, char** argv) {
+                             // its drafts, as pmtp_plan decided them just above: the lookup's or the draft layer's
+                             const int nd = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
+                                 sl.w_n, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
+-                                                          o.max_context - sl.p - 2)));
++                                                          sl.cap - sl.p - 2)));
+                             for (int j = 0; j < nd; ++j) {
+                                 G.rows[G.S] = b;
+                                 G.tok[G.S] = sl.w_lk ? sl.lk_tok[(size_t) j] : sl.draft[(size_t) j];
+@@ -18573,6 +18700,28 @@ int main(int argc, char** argv) {
+             }
+             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
+             // request's prompt and first token as a GEN 1, then continues it in that slot
++            if (line.rfind("BFREE ", 0) == 0) {   // BFREE <slot>: an idle elastic slot gives its K/V memory back and forgets its conversation
++                const int b = std::atoi(line.c_str() + 6);
++                if (o.slot_elastic && b >= 0 && b < (int) bs.size() && !bs[(size_t) b].active && slot_mapped_cells(b) != INT64_MAX) {
++                    // the conversation the slot holds moves to the RAM cache first (a next turn restores it into any slot), then the VRAM goes back
++                    if (!bs[(size_t) b].ids.empty()) park_slot(b);
++                    cudaDeviceSynchronize();
++                    int64_t freed = 0;
++                    for (size_t k = 0; k < bslot_ss.size(); ++k) {
++                        const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
++                        strata::core::SessionState& s = *bslot_ss[k][(size_t) b];
++                        for (int64_t j = 0; j < s.qsa_alloc; ++j)
++                            freed += strata::core::qsa_state_elastic_shrink(s.qsa_states[s.qsa_ord0 + j], o.slot_init_cells);
++                        strata::core::session_zero(s, g, nullptr, nullptr);
++                    }
++                    cudaDeviceSynchronize();
++                    bs[(size_t) b].reset_keep_cap();
++                    bs[(size_t) b].cap = std::min<int64_t>(slot_mapped_cells(b), bslot_cap[(size_t) b]);
++                    std::fprintf(stderr, "strata serve: slot %d K/V released: %lld chunks back to the driver, %lld cells stay mapped\n", b,
++                                 (long long) freed, (long long) bs[(size_t) b].cap);
++                }
++                continue;
++            }
+             if (line.rfind("BSTOP ", 0) == 0) {
+                 const int b = std::atoi(line.c_str() + 6);
+                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+@@ -19148,11 +19297,20 @@ int main(int argc, char** argv) {
+             req_imgs.clear();
+             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
+             // #6493: validate prompt + max_new before writing mrope_host (overflow-safe).
+-            if (n < 0 || max_new < 0 || o.max_context < 8 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
++            const int64_t req_cap = (admit_slot >= 0 && (size_t) admit_slot < bslot_cap.size()) ? bslot_cap[(size_t) admit_slot] : (int64_t) o.max_context;
++            if (n < 0 || max_new < 0 || req_cap < 8 || n > req_cap - 8 || max_new > req_cap - 8 - n) {
+                 std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
+-                            (long long) max_new, (long long) o.max_context);
++                            (long long) max_new, (long long) req_cap);
+                 continue;
+             }
++            if (admit_slot >= 0 && o.slot_elastic) {
++                std::string ge;
++                if (!slot_ensure_cells(admit_slot, n + max_new + 8, ge)) {
++                    std::printf("ERR slot memory: %s\n", ge.c_str());
++                    std::fflush(stdout);
++                    continue;
++                }
++            }
+             if (geni || !mrope_identity) {
+                 // positions for every cell this request can reach; the identity again for a text request
+                 std::string ve;
+@@ -19579,7 +19737,7 @@ int main(int argc, char** argv) {
+                     std::vector<int32_t> held = std::move(sl.ids);
+                     held.resize((size_t) rd_from);
+                     const bool held_cvec = sl.cvec;
+-                    sl = BSlot{};
++                    sl.reset_keep_cap();
+                     sl.ids = std::move(held);
+                     sl.checks = std::move(kept);
+                     sl.cvec = held_cvec;
+@@ -20982,7 +21140,7 @@ int main(int argc, char** argv) {
+                             strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
+                             cudaDeviceSynchronize();
+                         }
+-                        bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
++                        bs[(size_t) c->slot].reset_keep_cap();   // (it holds nothing until the read is done)
+                     }
+                     const auto tco = Clock::now();
+                     std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
+@@ -20998,7 +21156,7 @@ int main(int argc, char** argv) {
+                     }
+                     for (const CoReq* c : used) {
+                         BSlot& sl = bs[(size_t) c->slot];
+-                        sl = BSlot{};
++                        sl.reset_keep_cap();
+                         sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
+                         sl.cached = true;
+                         sl.cvec = want_cvec;
+@@ -21110,16 +21268,23 @@ int main(int argc, char** argv) {
+                 // where the rest is read the same way after it (more than a chunk and more than a short read left),
+                 // text only, and into a slot that is not decoding.
+                 auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
+-                    const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
+-                                     (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
+-                                     b0 - q > std::max<int64_t>(C_read, o.short_read);
++                    bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
++                               (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
++                               b0 - q > std::max<int64_t>(C_read, o.short_read);
+                     std::string ye;
++                    // --slot-elastic: the slot the part read will wait in (and go on in) must have K/V mapped for the whole request, not only for
++                    // what it held; a reserved slot that was never admitted into has the idle minimum.  Without this the copy below ran past the
++                    // mapped range ("invalid argument") and the engine ended.
++                    if (can && o.slot_elastic) {
++                        std::string ge;
++                        if (!slot_ensure_cells(ys, n + std::max<int64_t>(max_new, 0) + 8, ge)) { can = false; ye = ge; }
++                    }
+                     const auto ty = Clock::now();
+                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
+                     if (can) park_slot(ys);   // the conversation the slot holds, before this read overwrites it
+                     if (can && copy_to_slot(ys, pre, ye)) {
+                         BSlot& sl = bs[(size_t) ys];
+-                        sl = BSlot{};
++                        sl.reset_keep_cap();
+                         sl.ids = std::move(pre);
+                         sl.cached = true;
+                         sl.partial = true;
+@@ -21139,6 +21304,7 @@ int main(int argc, char** argv) {
+                         return true;
+                     }
+                     if (can) bs[(size_t) ys].cached = false;   // half written
++                    (void) cudaGetLastError();   // a failed copy leaves its error pending; the read goes on and its next kernel must not see it
+                     std::fprintf(stderr, "strata batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
+                                  (long long) n, ye.empty() ? "" : ": ", ye.c_str());
+                     return false;
+@@ -23740,7 +23906,7 @@ int main(int argc, char** argv) {
+                     BSlot& sl = bs[(size_t) admit_slot];
+                     if (ckpt_pool.on())
+                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+-                    sl = BSlot{};
++                    sl.reset_keep_cap();
+                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
+                     sl.active = true;
+                     sl.x = x;
+diff --git a/terminal/serve/dashboard.html b/terminal/serve/dashboard.html
+new file mode 100644
+index 000000000..752b91a95
+--- /dev/null
++++ b/terminal/serve/dashboard.html
+@@ -0,0 +1,226 @@
++<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>Strata live dashboard</title>
++<style>
++  :root { --bg:#0e1217; --panel:#161c24; --panel2:#1b232d; --line:#2a3441; --txt:#e6edf3; --mut:#8b98a8;
++          --ok:#3fb950; --warn:#d29922; --bad:#f85149; --blue:#58a6ff; --purple:#bc8cff; --teal:#39c5cf; --orange:#f0883e; }
++  * { box-sizing: border-box; }
++  body { margin:0; background:var(--bg); color:var(--txt); font:14px/1.4 system-ui,Segoe UI,Roboto,sans-serif; }
++  header { display:flex; align-items:center; gap:14px; padding:12px 18px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
++  header h1 { font-size:17px; margin:0; font-weight:600; }
++  .dot { width:10px; height:10px; border-radius:50%; background:var(--mut); display:inline-block; }
++  .dot.ok { background:var(--ok); box-shadow:0 0 8px var(--ok); } .dot.bad { background:var(--bad); }
++  .mut { color:var(--mut); } .small { font-size:12px; }
++  main { padding:16px 18px 40px; display:grid; gap:14px; max-width:1500px; margin:0 auto; }
++  .grid { display:grid; gap:12px; }
++  .cards { grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); }
++  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:11px 13px; }
++  .card h3 { margin:0 0 4px; font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); font-weight:600; }
++  .big { font-size:26px; font-weight:600; font-variant-numeric:tabular-nums; } .unit { font-size:13px; color:var(--mut); font-weight:400; }
++  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); margin:6px 0 0; font-weight:600; }
++  .bar { height:9px; background:#0b0f14; border:1px solid var(--line); border-radius:5px; overflow:hidden; margin-top:6px; display:flex; }
++  .bar > div { height:100%; transition:width .4s; } .bar.tall { height:16px; }
++  .slots { grid-template-columns:repeat(auto-fit,minmax(310px,1fr)); }
++  .slot { background:var(--panel); border:1px solid var(--line); border-left:4px solid var(--mut); border-radius:8px; padding:11px 13px; }
++  .slot.reading { border-left-color:var(--blue); } .slot.decoding, .slot.active { border-left-color:var(--ok); }
++  .slot.stale { border-left-color:var(--warn); } .slot.free { border-left-color:#3a4553; }
++  .slot .top { display:flex; justify-content:space-between; align-items:center; gap:8px; }
++  .slot .name { font-weight:600; }
++  .pill { font-size:11px; font-weight:700; padding:2px 8px; border-radius:10px; text-transform:uppercase; letter-spacing:.04em; background:#2a3441; }
++  .pill.reading { background:#16365c; color:var(--blue); } .pill.decoding, .pill.active { background:#123d1c; color:var(--ok); }
++  .pill.stale { background:#4a3a0e; color:var(--warn); } .pill.vram { background:#1d2f3d; color:var(--teal); } .pill.ram { background:#2d2340; color:var(--purple); }
++  .row { display:flex; justify-content:space-between; gap:8px; margin-top:4px; font-size:12.5px; } .row b { font-variant-numeric:tabular-nums; font-weight:600; }
++  .charts { grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); }
++  canvas { width:100%; height:130px; display:block; }
++  .legend { display:flex; gap:12px; font-size:11.5px; color:var(--mut); margin-top:4px; flex-wrap:wrap; } .legend i { display:inline-block; width:10px; height:3px; margin-right:4px; vertical-align:middle; }
++  table { width:100%; border-collapse:collapse; font-size:12.5px; font-variant-numeric:tabular-nums; }
++  th, td { text-align:right; padding:4px 8px; border-bottom:1px solid var(--line); } th:first-child, td:first-child { text-align:left; }
++  th { color:var(--mut); font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:.05em; }
++  .cols { grid-template-columns:2fr 1fr; } @media (max-width:1000px) { .cols { grid-template-columns:1fr; } }
++  #events { max-height:260px; overflow:auto; font:12px/1.5 ui-monospace,Consolas,monospace; }
++  #events div { padding:1px 0; border-bottom:1px dotted #222b36; } #events .t { color:var(--mut); margin-right:8px; }
++  .err { color:var(--bad); }
++</style>
++</head>
++<body>
++<header>
++  <span id="led" class="dot"></span><h1>Strata live dashboard</h1>
++  <span id="model" class="mut"></span><span id="mode" class="mut small"></span>
++  <span style="flex:1"></span><span id="status" class="mut small">connecting...</span>
++</header>
++<main>
++  <div class="grid cards" id="cards"></div>
++
++  <h2>Memory pool (K/V)</h2>
++  <div class="card" id="poolcard"></div>
++
++  <h2>Single-request session</h2>
++  <div class="card" id="solo"></div>
++
++  <h2>Slots</h2>
++  <div class="grid slots" id="slots"></div>
++
++  <h2>Last 15 minutes</h2>
++  <div class="grid charts">
++    <div class="card"><h3>Generation speed (tok/s)</h3><canvas id="c_tok"></canvas><div class="legend" id="l_tok"></div></div>
++    <div class="card"><h3>GPU memory and system RAM (GiB)</h3><canvas id="c_mem"></canvas><div class="legend" id="l_mem"></div></div>
++    <div class="card"><h3>GPU load: utilisation (%) and power (W)</h3><canvas id="c_gpu"></canvas><div class="legend" id="l_gpu"></div></div>
++    <div class="card"><h3>K/V mapped in the VRAM pool (GiB)</h3><canvas id="c_pool"></canvas><div class="legend" id="l_pool"></div></div>
++  </div>
++
++  <div class="grid cols">
++    <div class="card"><h3>Recent requests</h3><table id="reqs"></table></div>
++    <div class="card"><h3>Slot decisions</h3><div id="events"></div></div>
++  </div>
++  <h2>Usage</h2>
++  <div class="grid" id="usage" style="grid-template-columns:repeat(3,minmax(0,1fr))"></div>
++  <div class="card" style="margin-top:10px"><table id="udays"></table><div class="mut small" style="margin-top:6px">Kept on the server across restarts. Full history as JSON: <a href="/dashboard/usage" style="color:inherit">/dashboard/usage</a>. A session is a request that starts a new conversation (under 10% of its prompt came from a cache); busy time is wall-clock time with at least one request running, so overlapping requests count once.</div></div>
++
++</main>
++
++<script>
++"use strict";
++const $ = (id) => document.getElementById(id);
++const HIST = 450;                                   // points the server keeps: one every 2 s = 15 minutes
++let key = new URLSearchParams(location.search).get("key") || localStorage.getItem("strata_key") || "";
++if (key) localStorage.setItem("strata_key", key);
++const GIB = 1024 ** 3;
++const fmt = (n, d = 0) => (n === null || n === undefined || isNaN(n)) ? "-" : Number(n).toLocaleString("en-US", { maximumFractionDigits: d, minimumFractionDigits: d });
++const gib = (b, d = 1) => (b === null || b === undefined) ? "-" : fmt(b / GIB, d);
++const pct = (a, b) => b > 0 ? Math.max(0, Math.min(100, 100 * a / b)) : 0;
++const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour12: false });
++const dur = (s) => s === null || s === undefined ? "-" : (s >= 60 ? Math.floor(s / 60) + "m " + Math.round(s % 60) + "s" : s.toFixed(s < 10 ? 1 : 0) + "s");
++const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
++const COLORS = ["#58a6ff", "#3fb950", "#d29922", "#bc8cff", "#39c5cf", "#f0883e", "#f85149", "#8b98a8"];
++
++function bar(parts, tall) {                          // parts: [[percent, colour], ...]
++  return '<div class="bar' + (tall ? " tall" : "") + '">' + parts.map((p) => '<div style="width:' + p[0].toFixed(2) + '%;background:' + p[1] + '"></div>').join("") + "</div>";
++}
++function card(title, value, unit, extra) {
++  return '<div class="card"><h3>' + title + '</h3><div class="big">' + value + ' <span class="unit">' + (unit || "") + "</span></div>" + (extra || "") + "</div>";
++}
++
++function render(d) {
++  const hw = d.hardware || {}, live = d.live || {}, cache = d.cache || {}, eng = d.engine || {};
++  $("model").textContent = d.model + "  ·  " + fmt(eng.max_context) + " ctx  ·  KV " + (eng.kv || "?") + (eng.kv_resident ? " (window " + fmt(eng.kv_resident) + ")" : "");
++  $("mode").textContent = d.elastic ? "elastic slots · idle release " + (d.slot_idle_s > 0 ? d.slot_idle_s + " s" : "off") : (d.slots.length ? "fixed slots" : "single request path");
++
++  const tok = hw.tok_s || 0, vramUsed = hw.gpu_mem_used || 0, vramTot = hw.gpu_mem_total || 1, ramUsed = hw.ram_used || 0, ramTot = hw.ram_total || 1;
++  const running = live.running !== undefined ? live.running : (live.state === "idle" ? 0 : 1);
++  $("cards").innerHTML =
++    card("Generation", fmt(tok, 0), "tok/s", '<div class="mut small">mean ' + fmt(hw.tok_s_mean || 0, 0) + " · prefill " + fmt(hw.prefill_tok_s_mean || 0, 0) + " tok/s</div>") +
++    card("Requests", running + " running", "", '<div class="mut small">' + (live.queued || 0) + " queued · " + (live.admitting || 0) + " admitting · state " + (live.state || "?") + "</div>") +
++    card("GPU", fmt(hw.gpu_util || 0, 0), "% busy", '<div class="mut small">' + fmt(hw.gpu_temp || 0) + " °C · " + fmt(hw.gpu_power || 0) + " / " + fmt(hw.gpu_power_limit || 0) + " W</div>" +
++         bar([[pct(hw.gpu_power || 0, hw.gpu_power_limit || 575), (hw.gpu_temp || 0) > 83 ? "var(--bad)" : "var(--orange)"]])) +
++    card("GPU memory", gib(vramUsed), "/ " + gib(vramTot) + " GiB", bar([[pct(vramUsed, vramTot), pct(vramUsed, vramTot) > 94 ? "var(--bad)" : "var(--blue)"]]) +
++         '<div class="mut small">' + gib(vramTot - vramUsed) + " GiB free</div>") +
++    card("System RAM", gib(ramUsed), "/ " + gib(ramTot) + " GiB", bar([[pct(ramUsed, ramTot), pct(ramUsed, ramTot) > 90 ? "var(--bad)" : "var(--purple)"]]) +
++         '<div class="mut small">CPU ' + fmt(hw.cpu || 0, 0) + "% · PCIe " + fmt(hw.gpu_pcie_rx_mb || 0, 0) + " MB/s in</div>") +
++    card("Conversation cache (RAM)", fmt(cache.parked || 0), "parked", bar([[pct((+cache.bytes || 0) / 1048576, +cache.budget_mib || 1), "var(--teal)"]]) +
++         '<div class="mut small">' + gib(+cache.bytes || 0) + " of " + gib((+cache.budget_mib || 0) * 1048576, 0) + " GiB · " + fmt(cache.restores || 0) + " restores · " + fmt(cache.evictions || 0) + " evictions</div>") +
++    (cache.disk_on ? card("Conversation cache (SSD)", fmt(cache.disk_files || 0), "on disk", bar([[pct(+cache.disk_mib || 0, +cache.disk_cap_mib || 1), "var(--blue)"]]) +
++         '<div class="mut small">' + gib((+cache.disk_mib || 0) * 1048576) + " of " + gib((+cache.disk_cap_mib || 0) * 1048576, 0) + " GiB · " + fmt(cache.disk_writes || 0) + " spilled · " + fmt(cache.disk_reads || 0) + " read back" +
++         (cache.last_disk_event ? " · last: " + cache.last_disk_event + " " + fmt(cache.last_disk_tokens || 0) + " tokens" + (cache.last_disk_ms ? " in " + fmt(cache.last_disk_ms, 0) + " ms" : "") : "") + "</div>") : "");
++
++  // the pool
++  const p = d.pool;
++  if (p) {
++    const vs = d.slots.filter((s) => s.kind === "vram");
++    const totalCells = p.total_cells + p.init_cells * vs.length;          // growth room plus what every elastic slot always keeps mapped
++    const parts = vs.map((s) => [pct(s.mapped, totalCells), COLORS[s.slot % COLORS.length]]);
++    $("poolcard").innerHTML = '<div class="row"><span>VRAM pool for elastic slots</span><b>' + fmt(p.free_cells) + " of " + fmt(p.total_cells) + " cells free  (" + fmt(p.free_gib, 2) + " of " + fmt(p.total_gib, 2) + " GiB)</b></div>" +
++      bar(parts, true) +
++      '<div class="legend">' + d.slots.filter((s) => s.kind === "vram").map((s) => '<span><i style="background:' + COLORS[s.slot % COLORS.length] + '"></i>slot ' + s.slot + " " + fmt(s.mapped) + "</span>").join("") + '<span>free = rest of the bar</span></div>' +
++      '<div class="mut small" style="margin-top:6px">A request grows its slot from this pool; an idle slot parks its conversation in RAM and gives its memory back after ' + (d.slot_idle_s > 0 ? d.slot_idle_s + " s" : "(release is off)") + ". RAM slots hold their whole window in pinned RAM and use a small VRAM window.</div>";
++  } else {
++    $("poolcard").innerHTML = '<span class="mut">This server runs fixed-size slots (no elastic pool).</span>';
++  }
++
++  // slots
++  $("slots").innerHTML = d.slots.length ? d.slots.map((s) => {
++    const cls = s.state.split(" ")[0];
++    const r = s.request;
++    let reqLine = "";
++    if (r) {
++      reqLine = (s.state === "reading" ? "reading " + fmt(r.prompt_read) + " / " + fmt(r.prompt_tokens) + " tokens" :
++                 "generated " + fmt(r.generated) + " · prompt " + fmt(r.prompt_tokens) + " tokens") + " · " + dur(r.elapsed_s) + (r.tok_s ? " · " + fmt(r.tok_s, 0) + " tok/s" : "");
++    }
++    const mapNote = s.kind === "vram" ? fmt(s.mapped) + " / " + fmt(s.capacity) + " cells in VRAM" + (s.mapped_gib !== null ? " (" + fmt(s.mapped_gib, 2) + " GiB)" : "")
++                                      : s.kind === "ram" ? fmt(s.capacity) + " cells in pinned RAM (small VRAM window)" : fmt(s.capacity) + " cells";
++    const fill = s.kind === "ram" ? 100 : pct(s.mapped, s.capacity);
++    return '<div class="slot ' + cls + '"><div class="top"><span class="name">Slot ' + s.slot + '</span><span><span class="pill ' + s.kind + '">' + (s.kind === "vram" ? "VRAM" : s.kind === "ram" ? "RAM" : "fixed") +
++      '</span> <span class="pill ' + cls + '">' + esc(s.state) + "</span></span></div>" +
++      bar([[fill, s.kind === "ram" ? "var(--purple)" : "var(--teal)"]]) +
++      '<div class="row"><span>' + mapNote + "</span></div>" +
++      '<div class="row"><span>holds a conversation of</span><b>' + fmt(s.held_tokens) + " tokens</b></div>" +
++      (s.idle_s !== null && s.idle_s !== undefined ? '<div class="row"><span>idle</span><b>' + dur(s.idle_s) + (s.release_in_s !== null && s.release_in_s !== undefined ? " · moves to RAM in " + dur(s.release_in_s) : "") + "</b></div>" : "") +
++      (reqLine ? '<div class="row"><span>' + reqLine + "</span></div>" : "") +
++      (r && s.state === "reading" && r.prompt_tokens ? bar([[pct(r.prompt_read || 0, r.prompt_tokens), "var(--blue)"]]) : "") + "</div>";
++  }).join("") : '<span class="mut">No batch slots: one request at a time.</span>';
++
++  // the single-request session (a request that has the server to itself runs here, not in a slot, unless slot_only is on)
++  const so = d.solo || {};
++  const soloLine = so.active ? (so.state === "reading" ? "reading " + fmt(so.prompt_read) + " / " + fmt(so.prompt_tokens) + " tokens" : "generating " + fmt(so.generated) + " tokens · prompt " + fmt(so.prompt_tokens) + " tokens") + " · " + dur(so.elapsed_s) + (so.tok_s ? " · " + fmt(so.tok_s, 0) + " tok/s" : "") : "idle";
++  $("solo").innerHTML = '<div class="top" style="display:flex;justify-content:space-between;align-items:center"><span><span class="pill ram">RAM</span> <span class="pill ' + (so.active ? (so.state === "reading" ? "reading" : "decoding") : "free") + '">' + (so.active ? esc(so.state || "active") : "idle") + '</span></span>' +
++    '<span class="mut small">' + (so.slot_only ? "slot_only is ON: lone requests use the VRAM slots, so this session stays idle" : "fast path for a request that has the server to itself · K/V in pinned RAM with a small VRAM window") + '</span></div>' +
++    '<div class="row"><span>' + esc(soloLine) + '</span></div>';
++
++  // usage per day
++  const U = d.usage || {}, td = U.today || {}, hms = (x) => { x = Math.round(x || 0); return Math.floor(x / 3600) + "h " + String(Math.floor(x % 3600 / 60)).padStart(2, "0") + "m"; };
++  $("usage").innerHTML = card("Today: sessions", fmt(td.sessions || 0), "new conversations", '<div class="mut small">' + fmt(td.requests || 0) + " requests</div>") +
++    card("Today: tokens generated", fmt(td.output_tokens || 0), "tokens", '<div class="mut small">' + fmt(td.prompt_tokens || 0) + " prompt tokens (" + fmt(td.reused_tokens || 0) + " from cache)</div>") +
++    card("Today: run time", hms(td.busy_s), "busy", '<div class="mut small">' + hms(td.request_s) + " summed over requests · " + (td.decode_s ? fmt((td.output_tokens || 0) / td.decode_s, 0) + " tok/s average while decoding" : "no decoding yet") + "</div>");
++  $("udays").innerHTML = "<tr><th>day</th><th>sessions</th><th>requests</th><th>generated</th><th>prompt</th><th>from cache</th><th>busy</th></tr>" +
++    (U.days || []).map((r) => "<tr><td>" + r.day + "</td><td>" + fmt(r.sessions) + "</td><td>" + fmt(r.requests) + "</td><td>" + fmt(r.output_tokens) + "</td><td>" + fmt(r.prompt_tokens) + "</td><td>" + fmt(r.reused_tokens) + "</td><td>" + hms(r.busy_s) + "</td></tr>").join("");
++
++  // requests and events
++  $("reqs").innerHTML = "<tr><th>time</th><th>prompt</th><th>reused</th><th>output</th><th>took</th><th>end</th></tr>" +
++    (d.requests || []).map((r) => "<tr><td>" + clock(r.time) + "</td><td>" + fmt(r.prompt_tokens) + "</td><td>" + (r.prompt_tokens ? fmt(100 * (r.reused || 0) / r.prompt_tokens, 0) + "%" : "-") + "</td><td>" + fmt(r.output_tokens) + "</td><td>" + dur(r.duration_s) + "</td><td>" + esc(r.finish || "") + "</td></tr>").join("");
++  $("events").innerHTML = (d.events || []).slice().reverse().map((e) => '<div><span class="t">' + clock(e[0]) + "</span>" + esc(e[1]) + "</div>").join("") || '<span class="mut">no slot decisions yet</span>';
++
++  // history (the server keeps 15 minutes: [time, tok/s, GPU bytes, RAM bytes, util %, W, pool bytes])
++  const S = d.series || [], col = (i, f) => S.map((r) => (r[i] || 0) / f);
++  chart("c_tok", "l_tok", [["tok/s", col(1, 1), "#3fb950"]]);
++  chart("c_mem", "l_mem", [["GPU memory", col(2, GIB), "#58a6ff"], ["RAM", col(3, GIB), "#bc8cff"]]);
++  chart("c_gpu", "l_gpu", [["util %", col(4, 1), "#39c5cf"], ["power W", col(5, 1), "#f0883e"]], true);
++  chart("c_pool", "l_pool", [["mapped GiB", col(6, GIB), "#d29922"]]);
++}
++
++function chart(cid, lid, series, sepScale) {
++  const cv = $(cid), dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
++  if (cv.width !== w * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
++  const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
++  const all = series.flatMap((s) => s[1]); const n = HIST;
++  const scales = series.map((s) => Math.max(1e-6, sepScale ? Math.max(...s[1], 1) : Math.max(...all, 1)) * 1.08);
++  g.strokeStyle = "#222b36"; g.fillStyle = "#6b7788"; g.font = "10px system-ui"; g.lineWidth = 1;
++  for (let i = 0; i <= 3; i++) { const y = 6 + (h - 18) * i / 3; g.beginPath(); g.moveTo(30, y); g.lineTo(w, y); g.stroke();
++    g.fillText(fmt(scales[0] * (1 - i / 3), scales[0] < 10 ? 1 : 0), 0, y + 3); }
++  series.forEach((s, k) => {
++    g.strokeStyle = s[2]; g.lineWidth = 1.6; g.beginPath();
++    s[1].forEach((v, i) => { const x = 30 + (w - 32) * (i + n - s[1].length) / (n - 1), y = 6 + (h - 18) * (1 - v / scales[k]); i ? g.lineTo(x, y) : g.moveTo(x, y); });
++    g.stroke();
++  });
++  $(lid).innerHTML = series.map((s, k) => '<span><i style="background:' + s[2] + '"></i>' + s[0] + " " + fmt(s[1][s[1].length - 1], 1) + (sepScale && k ? "" : "") + "</span>").join("") + '<span>15 min → now</span>';
++}
++
++async function tick() {
++  try {
++    const r = await fetch("/dashboard/data", { headers: key ? { "Authorization": "Bearer " + key } : {}, cache: "no-store" });
++    if (r.status === 401 || r.status === 403) {
++      key = prompt("This server needs an API key:") || ""; if (key) localStorage.setItem("strata_key", key);
++      throw new Error("not authorised");
++    }
++    if (!r.ok) throw new Error("HTTP " + r.status);
++    render(await r.json());
++    $("led").className = "dot ok"; $("status").textContent = "live · updated " + new Date().toLocaleTimeString([], { hour12: false }); $("status").className = "mut small";
++  } catch (e) {
++    $("led").className = "dot bad"; $("status").textContent = "no data: " + e.message; $("status").className = "err small";
++  }
++}
++tick(); setInterval(tick, 1000);
++</script>
++</body>
++</html>
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index a8fad5ee4..b19f6a2ec 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -677,6 +677,10 @@ class ConvCacheLog:
+     REASONS = (("gave no memory back", "ram_no_progress"), ("physical RAM admission", "ram_floor"),
+                ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
+                ("below the", "short"), ("stage CUDA", "estimate"))
++    SSD_ON = re.compile(r"conversation cache: SSD tier in .*?, up to (\d+) MiB, kept across restarts: (\d+) conversations? adopted from the last run, ([\d.]+) MiB")
++    SSD_WRITE = re.compile(r"conversation cache: spilled (\d+) tokens to the SSD tier .*?on SSD (\d+), ([\d.]+) MiB")
++    SSD_READ = re.compile(r"conversation cache: read (\d+) tokens back from the SSD tier in ([\d.]+) ms.*?on SSD (\d+), ([\d.]+) MiB")
++    SSD_TOOK = re.compile(r"conversation cache: took (\d+) tokens back from the SSD writer")
+     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
+     # 0.2.25: strata-inkling's own words (ink_serve.h): a conversation parked in host RAM (--slot-cache-mib) and put back, one dropped when the budget is full, and the disk layer
+     # (--conversation-cache-dir): on at start, a conversation written to a file, one read back (also after a restart).
+@@ -782,6 +786,30 @@ class ConvCacheLog:
+                 if self.CLEARED.fullmatch(line):
+                     self.state["parked"] = self.state["bytes"] = 0
+                 continue
++            m = self.SSD_ON.search(line)
++            if m:
++                st = self.state
++                st["disk_on"], st["disk_cap_mib"], st["disk_files"], st["disk_mib"] = True, float(m.group(1)), int(m.group(2)), float(m.group(3))
++                continue
++            m = self.SSD_WRITE.search(line)
++            if m:
++                st = self.state
++                st["disk_on"], st["disk_files"], st["disk_mib"] = True, int(m.group(2)), float(m.group(3))
++                st["disk_writes"] += 1
++                st["last_disk_event"], st["last_disk_tokens"], st["last_disk_at"] = "spilled", int(m.group(1)), now
++                continue
++            m = self.SSD_READ.search(line)
++            if m:
++                st = self.state
++                st["disk_on"], st["disk_files"], st["disk_mib"] = True, int(m.group(3)), float(m.group(4))
++                st["disk_reads"] += 1
++                st["last_disk_event"], st["last_disk_tokens"], st["last_disk_at"] = "read back", int(m.group(1)), now
++                st["last_disk_ms"] = float(m.group(2))
++                continue
++            m = self.SSD_TOOK.search(line)
++            if m:
++                self.state["disk_saved"] = self.state.get("disk_saved", 0) + 1
++                continue
+             m = self.EVENT.search(line)
+             if m:
+                 st = self.state
+@@ -1091,6 +1119,27 @@ class StrataEngine:
+         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
+         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
+         self.batch = int(self.info.get("batch_slots") or 0)
++        # per-slot context capacities (--slot-ctx; INFO batch_slot_ctx=a,b,c): a request goes to a slot that can hold it
++        _full = int(getattr(self, "max_context", 0) or 0) or (1 << 40)
++        _sc = [int(x) for x in str(self.info.get("batch_slot_ctx") or "").split(",") if x.strip()]
++        self.slot_cap = ([c for c in _sc] + [_full] * self.batch)[:self.batch]
++        self.slot_het = len(set(self.slot_cap)) > 1
++        # --slot-elastic: the engine maps a slot's K/V as requests need it.  The server mirrors that (cells mapped per slot, cells left in the
++        # shared pool) to choose slots without asking, and BFREEs the least recently used idle slot when a request needs room.
++        self.slot_el = int(self.info.get("slot_elastic") or 0) == 1 and self.batch > 0
++        self.el_init = int(self.info.get("slot_init_cells") or 0)
++        self.pool_free = int(self.info.get("slot_pool_cells") or 0)
++        self.pool_total = self.pool_free
++        _kinds = [x.strip() == "1" for x in str(self.info.get("slot_kinds") or "").split(",") if x.strip()]
++        self.slot_is_el = (_kinds + [True] * self.batch)[:self.batch] if self.slot_el else [False] * self.batch   # elastic (VRAM on demand) or RAM-streaming
++        self.slot_mapped = [self.el_init if self.slot_is_el[b] else self.slot_cap[b] for b in range(self.batch)]
++        self._el_pend = {}
++        if self.slot_el:
++            self.slot_het = True      # size-aware routing and no coalescing
++            # a long cold read may give way to waiting short requests more than twice (each yield copies the part read into a slot, ~0.1-0.3 s)
++            self.YIELDS_MAX = max(2, int(os.environ.get("STRATA_YIELDS_MAX", "12") or 12))
++            print(f"[strata] elastic slots: {self.batch} slots start with {self.el_init} cells each; a shared pool of {self.pool_free} cells "
++                  f"(~{self.pool_free * int(self.info.get('slot_cell_bytes') or 0) / 2**30:.2f} GiB) grows them on demand", flush=True)
+         if asked and self.batch != asked:
+             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
+                   "(its log says why)", flush=True)
+@@ -1993,6 +2042,16 @@ class StrataEngine:
+ 
+     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
+ 
++    def _read_len(self, prompt: list[int]) -> int:
++        """What this request still has to READ: its prompt less the part an idle slot already holds.  A cached turn of a 414K-token conversation reads a
++        few hundred tokens, so it is a short request (it may cut into a long cold read; it is not 'a long prompt waiting')."""
++        if not getattr(self, "slot_el", False):
++            return len(prompt)
++        with self.slot_cv:
++            agreed = {}
++            held = max((self._slot_prefix(b, prompt, agreed) for b in range(self.batch) if not self.slot_busy[b]), default=0)
++        return max(1, len(prompt) - held)
++
+     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
+         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
+         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
+@@ -2102,6 +2161,8 @@ class StrataEngine:
+                     continue
+                 if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
+                     continue
++                if self.slot_het:   # coalescing does not know a waiting request's size: off with --slot-ctx
++                    break
+                 slot = self.pick_slot(prompt)
+                 if slot is None:
+                     break
+@@ -2133,17 +2194,34 @@ class StrataEngine:
+     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
+     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
+ 
+-    def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
++    SOLO_ALONE_S = float(os.environ.get("STRATA_SOLO_ALONE_S", "6") or 0)   # elastic slots: alone in its slot for this long -> back to the fast path
++
++    def _may_go_solo(self, left: int, times: int, embeddings, st: dict | None = None) -> bool:
+         """A request decoding in a slot that is alone now (no other slot busy, nobody waiting) goes back to the solo
+         path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
+         slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot."""
+-        if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
++        elastic = bool(getattr(self, "slot_el", False)) and st is not None
++        # (elastic slots: no cap on the number of hand-backs - a long request that other requests overlapped a few times must not stay in the slower slot path
++        # for good; it moves back once it has been alone for SOLO_ALONE_S seconds, which also keeps it from bouncing between the two)
++        if (embeddings or (times >= self.SOLO_AGAIN_MAX and not elastic) or left < self.SOLO_AGAIN_MIN_LEFT or
+                 not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
+             return False
+         if self.slot_read and self._several_chats():        # its next turn is read in this slot: it stays
+             return False
+         with self.slot_cv:
+-            return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
++            alone = sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
++        if not elastic:
++            return alone
++        if not alone:
++            st["since"] = None
++            return False
++        now = time.time()
++        if st.get("since") is None:
++            st["since"] = now
++        if now - st["since"] >= self.SOLO_ALONE_S:
++            st["since"] = None
++            return True
++        return False
+ 
+     # INFO slot_read=1: the engine reads the next turn of a conversation in the slot that holds it - no copy to its
+     # main sessions and back, no other slot stopped (BGEN ... slot_read=1; it answers DONE and BADM without a token).
+@@ -2169,6 +2247,12 @@ class StrataEngine:
+             return sum(1 for b in range(self.batch)
+                        if self.slot_busy[b] or now - self.slot_used[b] <= self.PARALLEL_STICKY_S) >= 2
+ 
++    def _slot_only(self) -> bool:
++        """Elastic slots with the setting slot_only (config / POST /settings): even a lone request is served in a slot (VRAM first) instead of the fast
++        single-request path, which keeps its K/V in RAM and does not touch the pool."""
++        fn = getattr(self, "slot_only_fn", None)
++        return bool(getattr(self, "slot_el", False) and fn is not None and fn())
++
+     def _turn_in_slot(self, prompt: list[int]) -> bool:
+         """This prompt is the next turn of a conversation a free slot holds, and several conversations are going on:
+         it is read in that slot (slot_read) instead of on the solo path."""
+@@ -2232,6 +2316,32 @@ class StrataEngine:
+             return any(e[0] * 2 <= plen for e in self.wait_lens)
+ 
+     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
++        # --slot-elastic: a refusal for slot memory means the mirror of the pool was optimistic: revert that assignment and take the engine's figure
++        try:
++            yield from self._generate_batched_inner(ids, max_new, sampling, cancel, embeddings)
++        except ValueError as e:
++            if getattr(self, "slot_el", False) and "slot memory" in str(e):
++                self._el_refused(str(e))
++            raise
++
++    def _el_refused(self, msg: str):
++        import re
++        m = re.search(r"(\d+) cells need ([\d.]+) GiB, ([\d.]+) GiB are free and (\d+) MiB stay reserved", msg)
++        if not m:
++            return
++        cells, free_gib, reserve_mib = int(m.group(1)), float(m.group(3)), int(m.group(4))
++        cell_bytes = int(self.info.get("slot_cell_bytes") or 0) or 1
++        with self.slot_cv:
++            for b, (prev, rounded) in list(self._el_pend.items()):
++                if rounded == cells and self.slot_mapped[b] == rounded and prev < rounded:
++                    self.slot_mapped[b] = prev
++                    self._el_pend.pop(b, None)
++                    break
++            self.pool_free = max(0, int((free_gib * 2**30 - reserve_mib * 2**20) / cell_bytes))
++            self._ev(f"slot memory refused; the pool is {self.pool_free} cells by the engine's count")
++            self.slot_cv.notify_all()
++
++    def _generate_batched_inner(self, ids, max_new, sampling, cancel, embeddings=None):
+         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
+         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
+         its prompt + what it generated: the engine reuses that prefix).  Otherwise: BGEN into a free slot, then the
+@@ -2242,6 +2352,13 @@ class StrataEngine:
+         admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
+         if not self.alive():
+             raise EngineDied("the engine is unavailable; this request was not sent")
++        # --slot-ctx: the cells this request can reach (prompt + reply + the engine's margin); pick_slot only offers slots that hold them
++        need_tokens = len(ids) + int(max_new or 0) + 8 if self.slot_het else 0
++        if need_tokens and self.slot_el and self._el_round(0, need_tokens) > self.el_init + self.pool_total:
++            raise ValueError(f"this request needs about {need_tokens} tokens of K/V, but the slot pool can hold at most {self.el_init + self.pool_total}")
++        if need_tokens and need_tokens > max(self.slot_cap):
++            raise ValueError(f"this request needs about {need_tokens} tokens of context (prompt {len(ids)} + up to {int(max_new or 0)} new), "
++                             f"but the largest slot holds {max(self.slot_cap)}")
+         self.progress, self.progress_ms, self.reused = None, 0, 0
+         born = self.gen                                 # the engine process this request is sent to
+         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
+@@ -2276,7 +2393,7 @@ class StrataEngine:
+         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
+         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
+         yielded_legs = []    # prompt reads that gave way before producing output
+-        ok = yield from self._take_control(cancel, len(prompt), new=True,
++        ok = yield from self._take_control(cancel, self._read_len(prompt), new=True,
+                                            prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+         if not ok:
+             self._release_preslot(cancel)
+@@ -2293,12 +2410,13 @@ class StrataEngine:
+         stop_sent = False
+         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
+         yields, solo_again, refused = 0, 0, 0
++        alone_st = {"since": None}     # elastic slots: since when this request has been alone in its slot
+         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
+         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+         try:
+             while True:   # a request in a slot that is left alone goes back to the solo path
+                 if not holding:
+-                    ok = yield from self._take_control(cancel, len(prompt))
++                    ok = yield from self._take_control(cancel, self._read_len(prompt))
+                     if not ok:
+                         return
+                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
+@@ -2308,7 +2426,7 @@ class StrataEngine:
+                 if getattr(self, "inkling_engine", False) and self.batch > 1:
+                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
+                 else:
+-                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
++                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)) and not self._slot_only()
+                 if solo:
+                     if getattr(self, "inkling_engine", False) and self.batch:
+                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
+@@ -2345,8 +2463,10 @@ class StrataEngine:
+                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+                                 self._shorter_waiting(len(prompt))):
+                             with self.slot_cv:          # the slot the part read will wait in
+-                                reserved = self.pick_slot(prompt)
++                                reserved = self.pick_slot(prompt, need=need_tokens, reclaim=True)
+                                 if reserved is not None:
++                                    if self.slot_el:
++                                        self._el_assign(reserved, need_tokens)
+                                     self.slot_busy[reserved] = True
+                                     self.slot_claims.add(reserved)
+                             if reserved is not None:
+@@ -2400,10 +2520,14 @@ class StrataEngine:
+                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
+                             with self.slot_cv:
+-                                slot = self.pick_slot(prompt, patience_until=patience)
++                                slot = self.pick_slot(prompt, patience_until=patience, need=need_tokens, reclaim=True)
+                                 if slot is not None:
+                                     self.slot_busy[slot] = True
+                                     self.slot_claims.add(slot)
++                                    if self.slot_el:
++                                        self._el_assign(slot, need_tokens)
++                                    if self.slot_het:
++                                        self._ev(f"slot {slot} (capacity {self.slot_cap[slot]}, mapped {self.slot_mapped[slot]}) takes a request of about {need_tokens} tokens; pool {self.pool_free}" if self.slot_el else f"slot {slot} (capacity {self.slot_cap[slot]}) takes a request of about {need_tokens} tokens")
+                                     if admit_wait:
+                                         admit_wait = False
+                                         self.admitting = max(0, self.admitting - 1)
+@@ -2418,7 +2542,7 @@ class StrataEngine:
+                                 self.ctl.release()
+                                 holding = False
+                             with self.slot_cv:
+-                                if self.pick_slot(prompt, patience_until=patience) is None:
++                                if self.pick_slot(prompt, patience_until=patience, need=need_tokens) is None:
+                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
+                                         # the stall check of #1317 only watches a request on the control lines; one
+                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
+@@ -2429,13 +2553,13 @@ class StrataEngine:
+                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
+                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
+                                     self._reap_orphan_slots()
+-                                if self.pick_slot(prompt, patience_until=patience) is None:
++                                if self.pick_slot(prompt, patience_until=patience, need=need_tokens) is None:
+                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
+                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
+                             if cancel.is_set():
+                                 return
+                             if not holding:
+-                                ok = yield from self._take_control(cancel, len(prompt))
++                                ok = yield from self._take_control(cancel, self._read_len(prompt))
+                                 if not ok:
+                                     return
+                                 holding, born = True, self.gen
+@@ -2448,7 +2572,7 @@ class StrataEngine:
+                         holding = False
+                         with self.slot_cv:
+                             epoch = self.ctl_epoch
+-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
++                        ok = yield from self._take_control(cancel, self._read_len(prompt), after_epoch=epoch)
+                         if not ok:
+                             return
+                         if self.gen != born:                    # #4451: the slot it holds was the old engine's
+@@ -2581,7 +2705,7 @@ class StrataEngine:
+                             continue
+                         yield t
+                         if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
+-                                                                                  embeddings):
++                                                                                  embeddings, alone_st):
+                             self._send_for(born, f"BSTOP {slot}")   # alone now: on with the drafts (below)
+                             going_solo = True
+                     elif line.startswith("BDONE "):
+@@ -2780,7 +2904,67 @@ class StrataEngine:
+         "dflash2" (drafting.engine_info), and the check for "dspark" alone silently turned the slot-0 preference off."""
+         return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
+ 
+-    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
++    def _el_round(self, b: int, cells: int) -> int:
++        return min(((cells + 8191) // 8192) * 8192, self.slot_cap[b])
++
++    def _el_extra(self, b: int, need: int) -> int:
++        """Cells slot b would have to map for a request of `need` cells (0 for a RAM-streaming slot: it holds its whole capacity)."""
++        if not self.slot_is_el[b]:
++            return 0
++        return max(0, self._el_round(b, need) - self.slot_mapped[b])
++
++    def _el_assign(self, b: int, need: int):
++        """The mirror of the engine's growth at b's admission (the caller holds slot_cv)."""
++        extra = self._el_extra(b, need)
++        if extra:
++            self._el_pend[b] = (self.slot_mapped[b], self._el_round(b, need))
++            self.slot_mapped[b] += extra
++            self.pool_free -= extra
++
++    def _ev(self, msg: str):
++        """A slot decision for the log and for the dashboard's event list."""
++        if not hasattr(self, "events"):
++            self.events = collections.deque(maxlen=300)
++        self.events.append((time.time(), msg))
++        print(f"[strata] {msg}", flush=True)
++
++    def _el_free(self, b: int, why: str):
++        """BFREE slot b: the engine parks its conversation in RAM and hands the K/V memory back (the caller holds slot_cv)."""
++        self._send(f"BFREE {b}")
++        gave = self.slot_mapped[b] - self.el_init
++        self.pool_free += gave
++        self.slot_mapped[b] = self.el_init
++        self.slot_held[b] = []
++        self._ev(f"slot {b} ({why}) gives back {gave} cells; pool now {self.pool_free} cells")
++
++    def el_idle_free(self, idle_s: float) -> int:
++        """Elastic slots idle for `idle_s` seconds hand their memory back.  0 = never."""
++        if not getattr(self, "slot_el", False) or idle_s <= 0 or not self.alive():
++            return 0
++        now, n = time.time(), 0
++        with self.slot_cv:
++            for b in range(self.batch):
++                if (self.slot_is_el[b] and not self.slot_busy[b] and b not in self.slot_claims
++                        and self.slot_mapped[b] > self.el_init and now - self.slot_used[b] >= idle_s):
++                    self._el_free(b, f"idle for {int(now - self.slot_used[b])} s")
++                    n += 1
++            if n:
++                self.slot_cv.notify_all()
++        return n
++
++    def _el_reclaim(self, need: int):
++        """Give back the memory of idle slots, least recently used first, until some idle slot can hold `need` cells."""
++        def feasible():
++            return any(self._el_extra(b, need) <= self.pool_free for b in range(self.batch)
++                       if not self.slot_busy[b] and self.slot_cap[b] >= need)
++        victims = sorted((b for b in range(self.batch) if not self.slot_busy[b] and self.slot_is_el[b] and self.slot_mapped[b] > self.el_init),
++                         key=lambda b: self.slot_used[b])
++        for v in victims:
++            if feasible():
++                break
++            self._el_free(v, "idle, least recently used")
++
++    def pick_slot(self, prompt: list[int], patience_until: float | None = None, need: int = 0, reclaim: bool = False) -> int | None:
+         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
+         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
+         conversations other slots hold stay for their next turns.  None: every slot is busy."""
+@@ -2792,6 +2976,15 @@ class StrataEngine:
+                 if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
+                     return None
+         free = [b for b in self.slot_order if not self.slot_busy[b]]
++        if need and self.slot_het:   # --slot-ctx: only slots that can hold the whole request
++            free = [b for b in free if self.slot_cap[b] >= need]
++        if need and self.slot_el:    # --slot-elastic: and only where the pool can map what the slot lacks
++            feas = [b for b in free if self._el_extra(b, need) <= self.pool_free]
++            if not feas and reclaim:
++                self._el_reclaim(need)
++                free = [b for b in self.slot_order if not self.slot_busy[b] and self.slot_cap[b] >= need]
++                feas = [b for b in free if self._el_extra(b, need) <= self.pool_free]
++            free = feas
+         if not free:
+             return None
+         gs = getattr(self, "slot_gs", 0)
+@@ -2816,7 +3009,9 @@ class StrataEngine:
+             # worth keeping (a held start of fewer than SLOT0_PREFIX_MAX tokens re-prefills in well under a second) beats slot 0; a real conversation keeps its slot
+             return 0
+         # without --batch-groups a held prefix of any length is taken, as before
+-        if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
++        # elastic slots: a slot that merely shares a word with the prompt is no reason to queue behind it (every prompt starts alike):
++        # it takes a real shared start (256 tokens), else the request goes to the best empty slot
++        if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else (256 if self.slot_el else 1)):
+             return best
+         # with --batch-groups: the group with the fewest busy slots first, so the requests spread over the
+         # pipeline's stages (two requests in one group leave the other stage idle); then empty, then least recent
+@@ -2824,7 +3019,10 @@ class StrataEngine:
+         for b in range(self.batch):
+             if self.slot_busy[b]:
+                 busy_in[self.slot_group[b]] = busy_in.get(self.slot_group[b], 0) + 1
+-        return min(free, key=lambda b: (busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0,
++        return min(free, key=lambda b: (0 if (not self.slot_el or self.slot_is_el[b]) else 1,   # VRAM first: elastic slots before RAM-streaming ones
++                                        self._el_extra(b, need) if (need and self.slot_el) else 0,   # elastic: the slot that has to map the least
++                                        self.slot_cap[b] if self.slot_het else 0,   # best fit first (the smallest slot that holds it)
++                                        busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0,
+                                         bool(self.slot_held[b]),
+                                         len(self.slot_held[b]) >= self.SIDE_REQUEST_MIN,
+                                         self.slot_used[b]))
+@@ -4468,6 +4666,8 @@ class Service:
+         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
+         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
+         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
++        self._slot_only_cfg = False
++        self.slot_idle_s = 120.0                      # elastic slots: idle seconds before an idle slot's VRAM goes back (config slot_idle_s, STRATA_SLOT_IDLE_S)
+         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
+         try:                                          # Inkling: one default thinking budget for every level (STRATA_INKLING_THINKING_BUDGET, tokens, 0 = none); None: by level
+             env_budget = os.environ.get("STRATA_INKLING_THINKING_BUDGET", "").strip()
+@@ -5487,6 +5687,194 @@ class Service:
+                     print(f"[strata] idle unload: {e}", flush=True)
+         threading.Thread(target=loop, daemon=True).start()
+ 
++    def dash_data(self) -> dict:
++        """GET /dashboard/data: what the live dashboard draws - the slots (kind, capacity, mapped, stale / active, idle countdown), the shared
++        pool, the hardware, the conversation cache, the last requests and the slot decisions."""
++        m = self.metrics()
++        eng, now = self.engine, time.time()
++        info = getattr(eng, "info", None) or {}
++        n = int(getattr(eng, "batch", 0) or 0)
++        el = bool(getattr(eng, "slot_el", False))
++        view = {}
++        try:
++            for r in (eng.slots_view() if n else []):
++                view[r["slot"]] = r
++        except Exception:
++            pass
++        idle_lim = float(self.shared.get("slot_idle_s", self.slot_idle_s))
++        cell_bytes = int(info.get("slot_cell_bytes") or 0)
++        slots = []
++        for b in range(n):
++            v = view.get(b, {})
++            busy = bool(eng.slot_busy[b])
++            kind = ("vram" if eng.slot_is_el[b] else "ram") if el else "fixed"
++            cap = int(eng.slot_cap[b])
++            mapped = int(eng.slot_mapped[b]) if el else cap
++            held = len(eng.slot_held[b])
++            used = eng.slot_used[b]
++            idle = None if busy or not used else max(0.0, now - used)
++            if busy:
++                state = v.get("state") or "active"
++            elif held:
++                state = "stale"
++            elif kind == "vram" and mapped > eng.el_init:
++                state = "free (memory kept)"
++            else:
++                state = "free"
++            rel = None
++            if kind == "vram" and not busy and mapped > eng.el_init and idle is not None and idle_lim > 0:
++                rel = max(0.0, idle_lim - idle)
++            slots.append({"slot": b, "kind": kind, "capacity": cap, "mapped": mapped,
++                          "mapped_gib": round(mapped * cell_bytes / 2 ** 30, 3) if (kind == "vram" and cell_bytes) else None,
++                          "state": state, "busy": busy, "held_tokens": held, "idle_s": idle, "release_in_s": rel,
++                          "request": ({k: v.get(k) for k in ("prompt_tokens", "prompt_read", "generated", "elapsed_s", "tok_s")} if busy else None)})
++        pool = None
++        if el:
++            pool = {"total_cells": eng.pool_total, "free_cells": eng.pool_free, "init_cells": eng.el_init, "cell_bytes": cell_bytes,
++                    "total_gib": round(eng.pool_total * cell_bytes / 2 ** 30, 2), "free_gib": round(max(0, eng.pool_free) * cell_bytes / 2 ** 30, 2)}
++        live = dict(m.get("live") or {})
++        live.pop("slots", None)
++        running = live.get("running")
++        n_busy = sum(1 for b in range(n) if eng.slot_busy[b])
++        solo_active = (running if running is not None else (0 if live.get("state") == "idle" else 1)) > n_busy or (n_busy == 0 and live.get("state") not in (None, "idle", "unloaded"))
++        solo = {"active": bool(solo_active), "state": live.get("state"), "prompt_tokens": live.get("prompt_tokens"), "prompt_read": live.get("prompt_read"),
++                "generated": live.get("generated"), "tok_s": live.get("tok_s"), "elapsed_s": live.get("elapsed_s"),
++                "slot_only": self._slot_only_now()}
++        reqs = [{k: r.get(k) for k in ("id", "time", "duration_s", "finish", "prompt_tokens", "reused", "output_tokens")}
++                for r in (m.get("requests") or [])[:15]]
++        eng_info = {k: (m.get("engine") or {}).get(k) for k in ("model", "max_context", "kv", "kv_resident", "batch_slots", "expert_cache_mib", "drafting", "version")}
++        return {"t": now, "model": self.model, "elastic": el, "engine": eng_info, "slot_idle_s": idle_lim, "pool": pool, "slots": slots,
++                "live": live, "hardware": m.get("hardware"), "hardware_static": m.get("hardware_static"), "cache": m.get("conversation_cache"),
++                "requests": reqs, "events": [[t, s] for t, s in list(getattr(eng, "events", []))[-60:]],
++                "series": list(getattr(self, "dash_series", [])), "solo": solo, "usage": self.usage_view(14)}
++
++    def _dash_sample(self) -> list:
++        """One point of the dashboard's history: [time, tok/s, GPU bytes used, RAM bytes used, GPU util %, GPU W, K/V bytes mapped in the VRAM pool]."""
++        now = {}
++        try:
++            now = self.telemetry.snapshot()["now"]
++        except Exception:
++            pass
++        eng = self.engine
++        cb = int((getattr(eng, "info", None) or {}).get("slot_cell_bytes") or 0)
++        mapped = 0
++        if getattr(eng, "slot_el", False):
++            mapped = sum(eng.slot_mapped[b] for b in range(eng.batch) if eng.slot_is_el[b]) * cb
++        return [round(time.time(), 1), round(float(self._tok_s() or 0.0), 1), now.get("gpu_mem_used") or 0, now.get("ram_used") or 0,
++                now.get("gpu_util") or 0, now.get("gpu_power") or 0, mapped]
++
++    def _slot_only_now(self) -> bool:
++        return bool(getattr(self.engine, "slot_el", False) and self.shared.get("slot_only", self._slot_only_cfg))
++
++    # ---- daily usage (dashboard): requests, new conversations ("sessions"), tokens and run time per local day, kept in a JSON file ----
++    USAGE_FIELDS = ("requests", "sessions", "prompt_tokens", "reused_tokens", "output_tokens", "busy_s", "request_s", "decode_s")
++
++    def usage_load(self):
++        self.usage_lock = threading.Lock()
++        self.usage_path = os.environ.get("STRATA_USAGE_FILE") or os.path.join(os.path.dirname(self.shared_path or "/mnt/ai/strata/x"), "usage-history.json")
++        self.usage_days, self.usage_dirty = {}, False
++        try:
++            with open(self.usage_path, "r", encoding="utf-8") as fh:
++                d = json.load(fh)
++            if isinstance(d, dict):
++                self.usage_days = {k: v for k, v in d.items() if isinstance(v, dict)}
++        except (OSError, ValueError):
++            pass
++
++    def _usage_day(self, t=None) -> dict:
++        key = time.strftime("%Y-%m-%d", time.localtime(t or time.time()))
++        day = self.usage_days.setdefault(key, {})
++        for k in self.USAGE_FIELDS:
++            day.setdefault(k, 0)
++        return day
++
++    def usage_add(self, started, duration_s, prompt, reused, out, decode_ms):
++        """One finished request.  A new conversation (a "session") reused under a tenth of its prompt from a cache."""
++        try:
++            with self.usage_lock:
++                day = self._usage_day(started + duration_s)
++                day["requests"] += 1
++                if prompt and (reused or 0) * 10 < prompt:
++                    day["sessions"] += 1
++                day["prompt_tokens"] += int(prompt or 0)
++                day["reused_tokens"] += int(reused or 0)
++                day["output_tokens"] += int(out or 0)
++                day["request_s"] = round(day["request_s"] + float(duration_s or 0), 1)
++                day["decode_s"] = round(day["decode_s"] + float(decode_ms or 0) / 1000, 1)
++                self.usage_dirty = True
++        except Exception as e:
++            print(f"[strata] usage: {e}", flush=True)
++
++    def usage_busy(self, dt):
++        with self.usage_lock:
++            day = self._usage_day()
++            day["busy_s"] = round(day["busy_s"] + dt, 1)
++            self.usage_dirty = True
++
++    def usage_save(self):
++        with self.usage_lock:
++            if not self.usage_dirty:
++                return
++            blob = json.dumps(self.usage_days, indent=1, sort_keys=True)
++            self.usage_dirty = False
++        try:
++            tmp = self.usage_path + ".tmp"
++            with open(tmp, "w", encoding="utf-8") as fh:
++                fh.write(blob)
++            os.replace(tmp, self.usage_path)
++        except OSError as e:
++            print(f"[strata] could not save the usage history: {e}", flush=True)
++
++    def usage_view(self, days=14) -> dict:
++        """Today and the last `days` days (0 = all), newest first."""
++        with self.usage_lock:
++            self._usage_day()
++            keys = sorted(self.usage_days, reverse=True)
++            rows = [dict(self.usage_days[k], day=k) for k in (keys if not days else keys[:days])]
++            total = {k: round(sum(self.usage_days[x].get(k, 0) for x in self.usage_days), 1) for k in self.USAGE_FIELDS}
++        return {"today": rows[0] if rows and rows[0]["day"] == time.strftime("%Y-%m-%d") else None, "days": rows, "all_time": total,
++                "since": keys[-1] if keys else None}
++
++    def start_dash_sampler(self):
++        """15 minutes of the dashboard's series (one point every 2 s), kept here so a reloaded page is not empty."""
++        self.dash_series = collections.deque(maxlen=450)
++        self.usage_load()
++        def loop():
++            while True:
++                time.sleep(2.0)
++                try:
++                    self.dash_series.append(self._dash_sample())
++                except Exception:
++                    pass
++                try:
++                    tick = getattr(self, "_usage_tick", 0) + 1
++                    self._usage_tick = tick
++                    eng = self.engine
++                    if any(eng.slot_busy) or (self.metrics().get("live") or {}).get("state") not in (None, "idle", "unloaded"):
++                        self.usage_busy(2.0)
++                    if tick % 15 == 0:
++                        self.usage_save()
++                except Exception:
++                    pass
++        threading.Thread(target=loop, daemon=True).start()
++
++    def start_slot_idle_loop(self):
++        """Elastic slots: an idle slot's conversation moves to RAM and its VRAM goes back after `slot_idle_s` seconds (the config's key; POST /settings
++        {\"defaults\": {\"slot_idle_s\": N}} changes it live; 0 = never)."""
++        eng = self.engine
++        if not getattr(eng, "slot_el", False):
++            return
++        def loop():
++            while True:
++                time.sleep(5.0)
++                try:
++                    eng.el_idle_free(float(self.shared.get("slot_idle_s", self.slot_idle_s)))
++                except Exception as e:
++                    print(f"[strata] idle slot release: {e}", flush=True)
++        threading.Thread(target=loop, daemon=True).start()
++        print(f"[strata] idle elastic slots move their conversation to RAM and hand their VRAM back after {self.slot_idle_s:.0f} s "
++              "(config slot_idle_s; live: POST /settings {\"defaults\": {\"slot_idle_s\": N}})", flush=True)
++
+     def set_shared(self, defaults) -> dict:
+         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
+         self.shared = clean_shared_defaults(defaults, hy4=self.hy4)
+@@ -6932,6 +7320,7 @@ class Service:
+                                 t["prompt_tokens"] += seen
+                                 t["reused"] += last.get("reused") or 0
+                                 t["output_tokens"] += n
++                                self.usage_add(started, time.time() - started, seen, last.get("reused"), n, last.get("decode_ms"))
+                                 t["prompt_ms"] += last.get("prompt_ms") or 0.0
+                                 t["decode_ms"] += last.get("decode_ms") or 0.0
+                                 t["drafts_offered"] += last.get("drafts_offered") or 0
+@@ -7841,6 +8230,27 @@ def make_handler(svc: Service):
+                 self.end_headers()
+                 self.wfile.write(body)
+                 return
++            if path == "/dashboard":
++                try:
++                    body = (Path(__file__).parent / "dashboard.html").read_bytes()
++                except OSError:
++                    self._json(404, {"error": "serve/dashboard.html is missing"})
++                    return
++                self.send_response(200)
++                self.send_header("Content-Type", "text/html; charset=utf-8")
++                self.send_header("Content-Length", str(len(body)))
++                self.send_header("Cache-Control", "no-store")
++                self.end_headers()
++                self.wfile.write(body)
++                return
++            if path == "/dashboard/usage":
++                if self._authorized():
++                    self._json(200, svc.usage_view(0))
++                return
++            if path == "/dashboard/data":
++                if self._authorized():
++                    self._json(200, svc.dash_data())
++                return
+             if path == "/metrics/prometheus":
+                 if self._authorized():
+                     body = svc.prometheus().encode()
+@@ -10084,6 +10494,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+         per_replica = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
+         svc.requested_slots = per_replica * len(groups) if groups else per_replica
+     svc.answer_room = cfg.get("answer_room") is not False
++    try:
++        svc.slot_idle_s = float(os.environ.get("STRATA_SLOT_IDLE_S") or cfg.get("slot_idle_s", 120))
++    except (TypeError, ValueError):
++        svc.slot_idle_s = 120.0
++    svc._slot_only_cfg = bool(cfg.get("slot_only", False))
++    if getattr(engine, "slot_el", False) and not os.environ.get("STRATA_ADMIT_SHORT_FIRST"):
++        # elastic slots: a request that has little to read (a chat turn, a cached agent turn) takes the prompt-reading lane before a long cold read that
++        # is still waiting (a long read that waited STRATA_ADMIT_MAX_WAIT_S, default 30, counts as short, so nothing starves)
++        sys.modules[__name__].ADMIT_SHORT_FIRST = 65536
++    engine.slot_only_fn = lambda: bool(svc.shared.get("slot_only", svc._slot_only_cfg))
++    svc.start_slot_idle_loop()
++    svc.start_dash_sampler()
+     if svc.inkling:                                     # #7043: a cap on the pictures the CPU picture reader gets (the reader the run config names, else CUDA and cpu), its own setting, 0 = off
+         svc.inkling_cfg = cfg
+         svc.inkling_cpu_pictures = inkling_kind.cpu_picture_reader(cfg)
+diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index f092b0651..a53ad9959 100644
+--- a/terminal/serve/server_parts/http_api.py
++++ b/terminal/serve/server_parts/http_api.py
+@@ -329,7 +329,7 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
+ 
+ 
+ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
+-               "experimental_speed_projection")
++               "experimental_speed_projection", "slot_idle_s", "slot_only")
+ 
+ 
+ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
+@@ -403,6 +403,13 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
+         elif key == "experimental_speed_projection":
+             if not isinstance(value, bool):
+                 raise ValueError("experimental_speed_projection: true or false")
++        elif key == "slot_only":      # elastic slots: serve even a lone request in a slot (VRAM first) instead of the single-request path
++            if not isinstance(value, bool):
++                raise ValueError("slot_only: true or false")
++        elif key == "slot_idle_s":      # elastic slots: seconds an idle slot keeps its VRAM before its conversation moves to RAM (0: never)
++            if not number or value != int(value) or not 0 <= value <= 86400:
++                raise ValueError("slot_idle_s: whole seconds, 0..86400 (0: never)")
++            value = int(value)
+         else:
+             raise ValueError(f"unknown setting {key!r}")
+         out[key] = float(value) if key in ("temperature", "top_p") else value

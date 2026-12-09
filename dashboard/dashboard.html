@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Strata live dashboard</title>
+<style>
+  :root { --bg:#0e1217; --panel:#161c24; --panel2:#1b232d; --line:#2a3441; --txt:#e6edf3; --mut:#8b98a8;
+          --ok:#3fb950; --warn:#d29922; --bad:#f85149; --blue:#58a6ff; --purple:#bc8cff; --teal:#39c5cf; --orange:#f0883e; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font:14px/1.4 system-ui,Segoe UI,Roboto,sans-serif; }
+  header { display:flex; align-items:center; gap:14px; padding:12px 18px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0; font-weight:600; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--mut); display:inline-block; }
+  .dot.ok { background:var(--ok); box-shadow:0 0 8px var(--ok); } .dot.bad { background:var(--bad); }
+  .mut { color:var(--mut); } .small { font-size:12px; }
+  main { padding:16px 18px 40px; display:grid; gap:14px; max-width:1500px; margin:0 auto; }
+  .grid { display:grid; gap:12px; }
+  .cards { grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:11px 13px; }
+  .card h3 { margin:0 0 4px; font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); font-weight:600; }
+  .big { font-size:26px; font-weight:600; font-variant-numeric:tabular-nums; } .unit { font-size:13px; color:var(--mut); font-weight:400; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); margin:6px 0 0; font-weight:600; }
+  .bar { height:9px; background:#0b0f14; border:1px solid var(--line); border-radius:5px; overflow:hidden; margin-top:6px; display:flex; }
+  .bar > div { height:100%; transition:width .4s; } .bar.tall { height:16px; }
+  .slots { grid-template-columns:repeat(auto-fit,minmax(310px,1fr)); }
+  .slot { background:var(--panel); border:1px solid var(--line); border-left:4px solid var(--mut); border-radius:8px; padding:11px 13px; }
+  .slot.reading { border-left-color:var(--blue); } .slot.decoding, .slot.active { border-left-color:var(--ok); }
+  .slot.stale { border-left-color:var(--warn); } .slot.free { border-left-color:#3a4553; }
+  .slot .top { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .slot .name { font-weight:600; }
+  .pill { font-size:11px; font-weight:700; padding:2px 8px; border-radius:10px; text-transform:uppercase; letter-spacing:.04em; background:#2a3441; }
+  .pill.reading { background:#16365c; color:var(--blue); } .pill.decoding, .pill.active { background:#123d1c; color:var(--ok); }
+  .pill.stale { background:#4a3a0e; color:var(--warn); } .pill.vram { background:#1d2f3d; color:var(--teal); } .pill.ram { background:#2d2340; color:var(--purple); }
+  .row { display:flex; justify-content:space-between; gap:8px; margin-top:4px; font-size:12.5px; } .row b { font-variant-numeric:tabular-nums; font-weight:600; }
+  .charts { grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); }
+  canvas { width:100%; height:130px; display:block; }
+  .legend { display:flex; gap:12px; font-size:11.5px; color:var(--mut); margin-top:4px; flex-wrap:wrap; } .legend i { display:inline-block; width:10px; height:3px; margin-right:4px; vertical-align:middle; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; font-variant-numeric:tabular-nums; }
+  th, td { text-align:right; padding:4px 8px; border-bottom:1px solid var(--line); } th:first-child, td:first-child { text-align:left; }
+  th { color:var(--mut); font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:.05em; }
+  .cols { grid-template-columns:2fr 1fr; } @media (max-width:1000px) { .cols { grid-template-columns:1fr; } }
+  #events { max-height:260px; overflow:auto; font:12px/1.5 ui-monospace,Consolas,monospace; }
+  #events div { padding:1px 0; border-bottom:1px dotted #222b36; } #events .t { color:var(--mut); margin-right:8px; }
+  .err { color:var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <span id="led" class="dot"></span><h1>Strata live dashboard</h1>
+  <span id="model" class="mut"></span><span id="mode" class="mut small"></span>
+  <span style="flex:1"></span><span id="status" class="mut small">connecting...</span>
+</header>
+<main>
+  <div class="grid cards" id="cards"></div>
+
+  <h2>Memory pool (K/V)</h2>
+  <div class="card" id="poolcard"></div>
+
+  <h2>Single-request session</h2>
+  <div class="card" id="solo"></div>
+
+  <h2>Slots</h2>
+  <div class="grid slots" id="slots"></div>
+
+  <h2>Last 15 minutes</h2>
+  <div class="grid charts">
+    <div class="card"><h3>Generation speed (tok/s)</h3><canvas id="c_tok"></canvas><div class="legend" id="l_tok"></div></div>
+    <div class="card"><h3>GPU memory and system RAM (GiB)</h3><canvas id="c_mem"></canvas><div class="legend" id="l_mem"></div></div>
+    <div class="card"><h3>GPU load: utilisation (%) and power (W)</h3><canvas id="c_gpu"></canvas><div class="legend" id="l_gpu"></div></div>
+    <div class="card"><h3>K/V mapped in the VRAM pool (GiB)</h3><canvas id="c_pool"></canvas><div class="legend" id="l_pool"></div></div>
+  </div>
+
+  <div class="grid cols">
+    <div class="card"><h3>Recent requests</h3><table id="reqs"></table></div>
+    <div class="card"><h3>Slot decisions</h3><div id="events"></div></div>
+  </div>
+  <h2>Usage</h2>
+  <div class="grid" id="usage" style="grid-template-columns:repeat(3,minmax(0,1fr))"></div>
+  <div class="card" style="margin-top:10px"><table id="udays"></table><div class="mut small" style="margin-top:6px">Kept on the server across restarts. Full history as JSON: <a href="/dashboard/usage" style="color:inherit">/dashboard/usage</a>. A session is a request that starts a new conversation (under 10% of its prompt came from a cache); busy time is wall-clock time with at least one request running, so overlapping requests count once.</div></div>
+
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const HIST = 450;                                   // points the server keeps: one every 2 s = 15 minutes
+let key = new URLSearchParams(location.search).get("key") || localStorage.getItem("strata_key") || "";
+if (key) localStorage.setItem("strata_key", key);
+const GIB = 1024 ** 3;
+const fmt = (n, d = 0) => (n === null || n === undefined || isNaN(n)) ? "-" : Number(n).toLocaleString("en-US", { maximumFractionDigits: d, minimumFractionDigits: d });
+const gib = (b, d = 1) => (b === null || b === undefined) ? "-" : fmt(b / GIB, d);
+const pct = (a, b) => b > 0 ? Math.max(0, Math.min(100, 100 * a / b)) : 0;
+const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour12: false });
+const dur = (s) => s === null || s === undefined ? "-" : (s >= 60 ? Math.floor(s / 60) + "m " + Math.round(s % 60) + "s" : s.toFixed(s < 10 ? 1 : 0) + "s");
+const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+const COLORS = ["#58a6ff", "#3fb950", "#d29922", "#bc8cff", "#39c5cf", "#f0883e", "#f85149", "#8b98a8"];
+
+function bar(parts, tall) {                          // parts: [[percent, colour], ...]
+  return '<div class="bar' + (tall ? " tall" : "") + '">' + parts.map((p) => '<div style="width:' + p[0].toFixed(2) + '%;background:' + p[1] + '"></div>').join("") + "</div>";
+}
+function card(title, value, unit, extra) {
+  return '<div class="card"><h3>' + title + '</h3><div class="big">' + value + ' <span class="unit">' + (unit || "") + "</span></div>" + (extra || "") + "</div>";
+}
+
+function render(d) {
+  const hw = d.hardware || {}, live = d.live || {}, cache = d.cache || {}, eng = d.engine || {};
+  $("model").textContent = d.model + "  ·  " + fmt(eng.max_context) + " ctx  ·  KV " + (eng.kv || "?") + (eng.kv_resident ? " (window " + fmt(eng.kv_resident) + ")" : "");
+  $("mode").textContent = d.elastic ? "elastic slots · idle release " + (d.slot_idle_s > 0 ? d.slot_idle_s + " s" : "off") : (d.slots.length ? "fixed slots" : "single request path");
+
+  const tok = hw.tok_s || 0, vramUsed = hw.gpu_mem_used || 0, vramTot = hw.gpu_mem_total || 1, ramUsed = hw.ram_used || 0, ramTot = hw.ram_total || 1;
+  const running = live.running !== undefined ? live.running : (live.state === "idle" ? 0 : 1);
+  $("cards").innerHTML =
+    card("Generation", fmt(tok, 0), "tok/s", '<div class="mut small">mean ' + fmt(hw.tok_s_mean || 0, 0) + " · prefill " + fmt(hw.prefill_tok_s_mean || 0, 0) + " tok/s</div>") +
+    card("Requests", running + " running", "", '<div class="mut small">' + (live.queued || 0) + " queued · " + (live.admitting || 0) + " admitting · state " + (live.state || "?") + "</div>") +
+    card("GPU", fmt(hw.gpu_util || 0, 0), "% busy", '<div class="mut small">' + fmt(hw.gpu_temp || 0) + " °C · " + fmt(hw.gpu_power || 0) + " / " + fmt(hw.gpu_power_limit || 0) + " W</div>" +
+         bar([[pct(hw.gpu_power || 0, hw.gpu_power_limit || 575), (hw.gpu_temp || 0) > 83 ? "var(--bad)" : "var(--orange)"]])) +
+    card("GPU memory", gib(vramUsed), "/ " + gib(vramTot) + " GiB", bar([[pct(vramUsed, vramTot), pct(vramUsed, vramTot) > 94 ? "var(--bad)" : "var(--blue)"]]) +
+         '<div class="mut small">' + gib(vramTot - vramUsed) + " GiB free</div>") +
+    card("System RAM", gib(ramUsed), "/ " + gib(ramTot) + " GiB", bar([[pct(ramUsed, ramTot), pct(ramUsed, ramTot) > 90 ? "var(--bad)" : "var(--purple)"]]) +
+         '<div class="mut small">CPU ' + fmt(hw.cpu || 0, 0) + "% · PCIe " + fmt(hw.gpu_pcie_rx_mb || 0, 0) + " MB/s in</div>") +
+    card("Conversation cache (RAM)", fmt(cache.parked || 0), "parked", bar([[pct((+cache.bytes || 0) / 1048576, +cache.budget_mib || 1), "var(--teal)"]]) +
+         '<div class="mut small">' + gib(+cache.bytes || 0) + " of " + gib((+cache.budget_mib || 0) * 1048576, 0) + " GiB · " + fmt(cache.restores || 0) + " restores · " + fmt(cache.evictions || 0) + " evictions</div>") +
+    (cache.disk_on ? card("Conversation cache (SSD)", fmt(cache.disk_files || 0), "on disk", bar([[pct(+cache.disk_mib || 0, +cache.disk_cap_mib || 1), "var(--blue)"]]) +
+         '<div class="mut small">' + gib((+cache.disk_mib || 0) * 1048576) + " of " + gib((+cache.disk_cap_mib || 0) * 1048576, 0) + " GiB · " + fmt(cache.disk_writes || 0) + " spilled · " + fmt(cache.disk_reads || 0) + " read back" +
+         (cache.last_disk_event ? " · last: " + cache.last_disk_event + " " + fmt(cache.last_disk_tokens || 0) + " tokens" + (cache.last_disk_ms ? " in " + fmt(cache.last_disk_ms, 0) + " ms" : "") : "") + "</div>") : "");
+
+  // the pool
+  const p = d.pool;
+  if (p) {
+    const vs = d.slots.filter((s) => s.kind === "vram");
+    const totalCells = p.total_cells + p.init_cells * vs.length;          // growth room plus what every elastic slot always keeps mapped
+    const parts = vs.map((s) => [pct(s.mapped, totalCells), COLORS[s.slot % COLORS.length]]);
+    $("poolcard").innerHTML = '<div class="row"><span>VRAM pool for elastic slots</span><b>' + fmt(p.free_cells) + " of " + fmt(p.total_cells) + " cells free  (" + fmt(p.free_gib, 2) + " of " + fmt(p.total_gib, 2) + " GiB)</b></div>" +
+      bar(parts, true) +
+      '<div class="legend">' + d.slots.filter((s) => s.kind === "vram").map((s) => '<span><i style="background:' + COLORS[s.slot % COLORS.length] + '"></i>slot ' + s.slot + " " + fmt(s.mapped) + "</span>").join("") + '<span>free = rest of the bar</span></div>' +
+      '<div class="mut small" style="margin-top:6px">A request grows its slot from this pool; an idle slot parks its conversation in RAM and gives its memory back after ' + (d.slot_idle_s > 0 ? d.slot_idle_s + " s" : "(release is off)") + ". RAM slots hold their whole window in pinned RAM and use a small VRAM window.</div>";
+  } else {
+    $("poolcard").innerHTML = '<span class="mut">This server runs fixed-size slots (no elastic pool).</span>';
+  }
+
+  // slots
+  $("slots").innerHTML = d.slots.length ? d.slots.map((s) => {
+    const cls = s.state.split(" ")[0];
+    const r = s.request;
+    let reqLine = "";
+    if (r) {
+      reqLine = (s.state === "reading" ? "reading " + fmt(r.prompt_read) + " / " + fmt(r.prompt_tokens) + " tokens" :
+                 "generated " + fmt(r.generated) + " · prompt " + fmt(r.prompt_tokens) + " tokens") + " · " + dur(r.elapsed_s) + (r.tok_s ? " · " + fmt(r.tok_s, 0) + " tok/s" : "");
+    }
+    const mapNote = s.kind === "vram" ? fmt(s.mapped) + " / " + fmt(s.capacity) + " cells in VRAM" + (s.mapped_gib !== null ? " (" + fmt(s.mapped_gib, 2) + " GiB)" : "")
+                                      : s.kind === "ram" ? fmt(s.capacity) + " cells in pinned RAM (small VRAM window)" : fmt(s.capacity) + " cells";
+    const fill = s.kind === "ram" ? 100 : pct(s.mapped, s.capacity);
+    return '<div class="slot ' + cls + '"><div class="top"><span class="name">Slot ' + s.slot + '</span><span><span class="pill ' + s.kind + '">' + (s.kind === "vram" ? "VRAM" : s.kind === "ram" ? "RAM" : "fixed") +
+      '</span> <span class="pill ' + cls + '">' + esc(s.state) + "</span></span></div>" +
+      bar([[fill, s.kind === "ram" ? "var(--purple)" : "var(--teal)"]]) +
+      '<div class="row"><span>' + mapNote + "</span></div>" +
+      '<div class="row"><span>holds a conversation of</span><b>' + fmt(s.held_tokens) + " tokens</b></div>" +
+      (s.idle_s !== null && s.idle_s !== undefined ? '<div class="row"><span>idle</span><b>' + dur(s.idle_s) + (s.release_in_s !== null && s.release_in_s !== undefined ? " · moves to RAM in " + dur(s.release_in_s) : "") + "</b></div>" : "") +
+      (reqLine ? '<div class="row"><span>' + reqLine + "</span></div>" : "") +
+      (r && s.state === "reading" && r.prompt_tokens ? bar([[pct(r.prompt_read || 0, r.prompt_tokens), "var(--blue)"]]) : "") + "</div>";
+  }).join("") : '<span class="mut">No batch slots: one request at a time.</span>';
+
+  // the single-request session (a request that has the server to itself runs here, not in a slot, unless slot_only is on)
+  const so = d.solo || {};
+  const soloLine = so.active ? (so.state === "reading" ? "reading " + fmt(so.prompt_read) + " / " + fmt(so.prompt_tokens) + " tokens" : "generating " + fmt(so.generated) + " tokens · prompt " + fmt(so.prompt_tokens) + " tokens") + " · " + dur(so.elapsed_s) + (so.tok_s ? " · " + fmt(so.tok_s, 0) + " tok/s" : "") : "idle";
+  $("solo").innerHTML = '<div class="top" style="display:flex;justify-content:space-between;align-items:center"><span><span class="pill ram">RAM</span> <span class="pill ' + (so.active ? (so.state === "reading" ? "reading" : "decoding") : "free") + '">' + (so.active ? esc(so.state || "active") : "idle") + '</span></span>' +
+    '<span class="mut small">' + (so.slot_only ? "slot_only is ON: lone requests use the VRAM slots, so this session stays idle" : "fast path for a request that has the server to itself · K/V in pinned RAM with a small VRAM window") + '</span></div>' +
+    '<div class="row"><span>' + esc(soloLine) + '</span></div>';
+
+  // usage per day
+  const U = d.usage || {}, td = U.today || {}, hms = (x) => { x = Math.round(x || 0); return Math.floor(x / 3600) + "h " + String(Math.floor(x % 3600 / 60)).padStart(2, "0") + "m"; };
+  $("usage").innerHTML = card("Today: sessions", fmt(td.sessions || 0), "new conversations", '<div class="mut small">' + fmt(td.requests || 0) + " requests</div>") +
+    card("Today: tokens generated", fmt(td.output_tokens || 0), "tokens", '<div class="mut small">' + fmt(td.prompt_tokens || 0) + " prompt tokens (" + fmt(td.reused_tokens || 0) + " from cache)</div>") +
+    card("Today: run time", hms(td.busy_s), "busy", '<div class="mut small">' + hms(td.request_s) + " summed over requests · " + (td.decode_s ? fmt((td.output_tokens || 0) / td.decode_s, 0) + " tok/s average while decoding" : "no decoding yet") + "</div>");
+  $("udays").innerHTML = "<tr><th>day</th><th>sessions</th><th>requests</th><th>generated</th><th>prompt</th><th>from cache</th><th>busy</th></tr>" +
+    (U.days || []).map((r) => "<tr><td>" + r.day + "</td><td>" + fmt(r.sessions) + "</td><td>" + fmt(r.requests) + "</td><td>" + fmt(r.output_tokens) + "</td><td>" + fmt(r.prompt_tokens) + "</td><td>" + fmt(r.reused_tokens) + "</td><td>" + hms(r.busy_s) + "</td></tr>").join("");
+
+  // requests and events
+  $("reqs").innerHTML = "<tr><th>time</th><th>prompt</th><th>reused</th><th>output</th><th>took</th><th>end</th></tr>" +
+    (d.requests || []).map((r) => "<tr><td>" + clock(r.time) + "</td><td>" + fmt(r.prompt_tokens) + "</td><td>" + (r.prompt_tokens ? fmt(100 * (r.reused || 0) / r.prompt_tokens, 0) + "%" : "-") + "</td><td>" + fmt(r.output_tokens) + "</td><td>" + dur(r.duration_s) + "</td><td>" + esc(r.finish || "") + "</td></tr>").join("");
+  $("events").innerHTML = (d.events || []).slice().reverse().map((e) => '<div><span class="t">' + clock(e[0]) + "</span>" + esc(e[1]) + "</div>").join("") || '<span class="mut">no slot decisions yet</span>';
+
+  // history (the server keeps 15 minutes: [time, tok/s, GPU bytes, RAM bytes, util %, W, pool bytes])
+  const S = d.series || [], col = (i, f) => S.map((r) => (r[i] || 0) / f);
+  chart("c_tok", "l_tok", [["tok/s", col(1, 1), "#3fb950"]]);
+  chart("c_mem", "l_mem", [["GPU memory", col(2, GIB), "#58a6ff"], ["RAM", col(3, GIB), "#bc8cff"]]);
+  chart("c_gpu", "l_gpu", [["util %", col(4, 1), "#39c5cf"], ["power W", col(5, 1), "#f0883e"]], true);
+  chart("c_pool", "l_pool", [["mapped GiB", col(6, GIB), "#d29922"]]);
+}
+
+function chart(cid, lid, series, sepScale) {
+  const cv = $(cid), dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  if (cv.width !== w * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+  const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  const all = series.flatMap((s) => s[1]); const n = HIST;
+  const scales = series.map((s) => Math.max(1e-6, sepScale ? Math.max(...s[1], 1) : Math.max(...all, 1)) * 1.08);
+  g.strokeStyle = "#222b36"; g.fillStyle = "#6b7788"; g.font = "10px system-ui"; g.lineWidth = 1;
+  for (let i = 0; i <= 3; i++) { const y = 6 + (h - 18) * i / 3; g.beginPath(); g.moveTo(30, y); g.lineTo(w, y); g.stroke();
+    g.fillText(fmt(scales[0] * (1 - i / 3), scales[0] < 10 ? 1 : 0), 0, y + 3); }
+  series.forEach((s, k) => {
+    g.strokeStyle = s[2]; g.lineWidth = 1.6; g.beginPath();
+    s[1].forEach((v, i) => { const x = 30 + (w - 32) * (i + n - s[1].length) / (n - 1), y = 6 + (h - 18) * (1 - v / scales[k]); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+    g.stroke();
+  });
+  $(lid).innerHTML = series.map((s, k) => '<span><i style="background:' + s[2] + '"></i>' + s[0] + " " + fmt(s[1][s[1].length - 1], 1) + (sepScale && k ? "" : "") + "</span>").join("") + '<span>15 min → now</span>';
+}
+
+async function tick() {
+  try {
+    const r = await fetch("/dashboard/data", { headers: key ? { "Authorization": "Bearer " + key } : {}, cache: "no-store" });
+    if (r.status === 401 || r.status === 403) {
+      key = prompt("This server needs an API key:") || ""; if (key) localStorage.setItem("strata_key", key);
+      throw new Error("not authorised");
+    }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    render(await r.json());
+    $("led").className = "dot ok"; $("status").textContent = "live · updated " + new Date().toLocaleTimeString([], { hour12: false }); $("status").className = "mut small";
+  } catch (e) {
+    $("led").className = "dot bad"; $("status").textContent = "no data: " + e.message; $("status").className = "err small";
+  }
+}
+tick(); setInterval(tick, 1000);
+</script>
+</body>
+</html>
