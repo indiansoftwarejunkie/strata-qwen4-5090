@@ -14,7 +14,7 @@ It does **not** contain model weights or the Strata engine source. It builds on:
 `patches/0001-iq_pack-guard-none-record.patch` guards a `None` record in `terminal/tools/iq_pack.py`
 (fused-expert split path). `scripts/01_build.sh` also derives `make_profile_40x256.py` from the stock
 `make_profile.py` by changing one constant (48x512 -> 40x256). Optionally (`DYNAMIC=1 scripts/01_build.sh`) `patches/0002-dynamic-slots-ssd-usage.patch` adds dynamic slots, the yield fix and the dashboard (7 files in `engine/` and
-`terminal/serve/`, about 1,450 lines of diff). It is a derivative of Strata under Strata's MIT license and is offered under the same terms. It is unofficial and is not
+`terminal/serve/`, about 1,600 lines of diff). It is a derivative of Strata under Strata's MIT license and is offered under the same terms. It is unofficial and is not
 endorsed by the Strata authors. Nothing else in Strata is modified.
 
 ## If you redistribute converted weights

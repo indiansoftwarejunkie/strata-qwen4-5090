@@ -102,6 +102,10 @@ while counting stayed correct. The cause is unknown; one suspect is how a conver
 Until that is checked, do not rely on the dynamic-slot path for correctness-sensitive work at very long contexts. The `solo` preset serves one request at a time and does not use
 slots, and `dual` uses two fixed slots without the elastic memory; neither was run on this workload, so no claim is made for them either way.
 
+**Sharing the card with other GPU programs (ComfyUI and similar):** the engine sizes its slot pool once, from the VRAM free at start. If an image or video generator is running
+when the engine (re)starts, the pool can come out empty. Set `STRATA_PRE_ENGINE_CMD` to a command that frees the card (for example, one that asks the other program to unload its
+models); the server runs it before every engine start. Details: `docs/DYNAMIC_SLOTS_PLAN.md`.
+
 ### Conversation cache on disk (optional, off in the stock config)
 A finished conversation is kept in RAM so it can resume without re-reading its prompt (about 8 conversations, 15 GiB). With the SSD tier on (a Strata feature that we enabled and measured; see
 `docs/DYNAMIC_SLOTS_PLAN.md`), the oldest ones go to disk instead of being dropped and survive a restart. An 80K-token conversation resumes in about 0.3-0.7 s instead of

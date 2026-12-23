@@ -56,6 +56,10 @@ path, a slot, and a yield-resume) has been done. The speed and latency results i
 
 Only two of these runs' raw files are included under `bench/results/`; the rest were run on the author's server.
 
+**Timing note:** every run above predates the crash fix described in `docs/DYNAMIC_SLOTS_PLAN.md` (`dynslots-m7-crashfix`, 2026-12-22: a slot's draft row could land one cell past its
+mapped K/V). That is a separate, now fixed bug, and nobody has shown that it caused the wrong lookups. The lookup-accuracy runs have **not** been repeated on the fixed engine; until
+they are, the problem above stays open.
+
 ## Caveats
 * The counted output is extremely predictable, so the fast path's speculative drafting makes it run at ~555 tok/s; ordinary prose is slower (about 430). Compare scenarios
   with each other, not with prose speeds. In slots that drafting help is smaller, which exaggerates the single-vs-double gap for this kind of output.

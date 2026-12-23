@@ -75,7 +75,7 @@ index caa28b29e..0a7fb8ce7 100644
  
  /// How one state holds its K/V: `mode` as in QsaState::kv_mode, `slots` VRAM pages of `pages` logical ones.
 diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
-index 4b4ca89ca..b65cc9e98 100644
+index 4b4ca89ca..5319a2a8b 100644
 --- a/engine/src/core/verify.cpp
 +++ b/engine/src/core/verify.cpp
 @@ -4679,7 +4679,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string&
@@ -89,8 +89,87 @@ index 4b4ca89ca..b65cc9e98 100644
              err = "verify: a slot's session is not carved like the stage's own (layer range, context)";
              return false;
          }
+@@ -5426,6 +5428,24 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
+     return run_slot_rows(rows, S, tokens, pos, pool, user, out, err);
+ }
+ 
++// ---- DIAG (m6): the crashing "verify batch: an illegal memory access" is a write to an unmapped page, reported late (the fault is asynchronous).
++// These two helpers name the window's rows: the slot, the position it writes, and what that slot's elastic K/V has mapped.  STRATA_DIAG_ROWS=0 turns them off.
++namespace {
++int64_t diag_slot_mapped(const strata::core::SessionState& s, int64_t* mx = nullptr) {
++    int64_t lo = INT64_MAX, hi = -1;
++    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
++        const int64_t c = strata::core::qsa_state_elastic_cells(s.qsa_states[s.qsa_ord0 + j]);
++        if (c >= 0) { lo = std::min(lo, c); hi = std::max(hi, c); }
++    }
++    if (mx) *mx = hi;
++    return lo;   // INT64_MAX: no elastic state
++}
++bool diag_rows_on() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_DIAG_ROWS"); return v == nullptr || v[0] != '0'; }();
++    return on;
++}
++}  // namespace
++
+ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
+                              void* user, int32_t* out, std::string& err) {
+ #if defined(STRATA_GPU_METAL)
+@@ -5465,6 +5485,35 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
+     const OnDevice on_device(device_);
+     split_logits_materialized_ = false;
+     const ModelGeometry& g = *g_;
++    // DIAG (m6): every row must write inside what its slot has mapped; say so, loudly, before the launch (the first 40 times)
++    auto diag_dump = [&](const char* where, const char* what) {
++        std::fprintf(stderr, "strata diag: %s: %s; window of %d row(s), %zu slot(s), last cudaGetLastError: %s\n", where, what, S, slots_.size(),
++                     cudaGetErrorString(cudaGetLastError()));
++        for (int t = 0; t < S; ++t) {
++            const int b = rows[t];
++            int64_t mx = -1, mp = INT64_MAX;
++            if (b >= 0 && b < (int) slots_.size() && slots_[(size_t) b] != nullptr) mp = diag_slot_mapped(*slots_[(size_t) b], &mx);
++            std::fprintf(stderr, "strata diag:   row %d: slot %d token %d pos %lld  mapped(min %lld max %lld)%s\n", t, b, (int) tokens[t], (long long) pos[t],
++                         mp == INT64_MAX ? -1LL : (long long) mp, (long long) mx,
++                         (mp != INT64_MAX && pos[t] + 1 > mp) ? "  <== BEYOND MAPPED" : "");
++        }
++        std::fflush(stderr);
++    };
++    if (diag_rows_on()) {
++        static std::atomic<int> diag_prints{0};
++        for (int t = 0; t < S; ++t) {
++            const int b = rows[t];
++            if (b < 0 || b >= (int) slots_.size() || slots_[(size_t) b] == nullptr) {
++                if (diag_prints.fetch_add(1) < 40) diag_dump("window row names a bad slot", "BAD SLOT");
++                break;
++            }
++            const int64_t mp = diag_slot_mapped(*slots_[(size_t) b]);
++            if (mp != INT64_MAX && pos[t] + 1 > mp) {
++                if (diag_prints.fetch_add(1) < 40) diag_dump("row beyond the slot's mapped K/V (before launch)", "VIOLATION");
++                break;
++            }
++        }
++    }
+     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
+     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
+@@ -5488,7 +5537,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
+             *flag = 1;
+         }
+         const cudaError_t se = cudaStreamSynchronize(cs_);
+-        if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
++        if (se != cudaSuccess) { diag_dump("GPU FAULT reported by the window's sync (all-resident path)", cudaGetErrorString(se)); err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
+         cudaStreamSynchronize(copy_);
+         if (prof_on_) collect_profile();
+         ++windows;
+@@ -5553,7 +5602,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
+         ms_pool += ms_since(b);
+     }
+     const cudaError_t se = cudaStreamSynchronize(cs_);
+-    if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
++    if (se != cudaSuccess) { diag_dump("GPU FAULT reported by the window's sync (layer-by-layer path)", cudaGetErrorString(se)); err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
+     cudaStreamSynchronize(copy_);
+     if (prof_on_) collect_profile();
+     ++windows;
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index 518454255..c654043a3 100644
+index 518454255..1114f08ae 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
 @@ -1023,6 +1023,11 @@ struct Options {
@@ -318,7 +397,21 @@ index 518454255..c654043a3 100644
                      want = std::min(want, df2_cap);
                      if (q.draft_ready && df2_conf > 0.0) {   // a draft row is worth its cost where the chain so far is likely: the product of the selector's probabilities
                          double chain = 1.0;
-@@ -17404,7 +17531,7 @@ int main(int argc, char** argv) {
+@@ -17312,7 +17439,12 @@ int main(int argc, char** argv) {
+             for (size_t offset = 0; offset < bs.size(); ++offset) {
+                 const int b = (int) ((next_slot + offset) % bs.size());
+                 if (!bs[(size_t) b].active) continue;
+-                const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
++                // --batch-mtp: every slot carries one draft row, at position p + 1.  That row is a K/V WRITE, so it must lie inside what the slot has
++                // mapped (cap): p + 1 < cap.  The finish test after each emitted token (`sl.p + 2 > sl.cap`) lets a slot reach p = cap - 1, and a draft row
++                // there wrote one cell past the mapped K/V - an illegal memory access in "verify batch", seen on elastic slots at exact multiples of the
++                // growth step (196608 = 24 x 8192).  A slot with no room for the row runs this window with its token alone (as the DFlash2 planner does).
++                const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
++                                            : batch_mtp ? (bs[(size_t) b].p + 2 <= bs[(size_t) b].cap ? 1 : 0) : 0;
+                 if (S + 1 + extra > win_cap) break;
+                 BSlot& q = bs[(size_t) b];
+                 if (batch_mtp && !q.draft_ready && !batch_df2) {
+@@ -17404,7 +17536,7 @@ int main(int argc, char** argv) {
                  int kp = 1;   // the proposals the target picked, in order: row j + 1 stands when the target's pick after row j is its token and nothing ended
                  while (batch_mtp && kp < nrow[a] && outb[i + kp - 1] == tok[i + kp] && !sl.stop &&
                         std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + kp - 1]) == o.eos_ids.end() &&
@@ -327,7 +420,7 @@ index 518454255..c654043a3 100644
                      ++kp;
                  keep[b] = kp;
              }
-@@ -17466,7 +17593,7 @@ int main(int argc, char** argv) {
+@@ -17466,7 +17598,7 @@ int main(int argc, char** argv) {
                      const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                      const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                      : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
@@ -336,7 +429,7 @@ index 518454255..c654043a3 100644
                      if (fin != nullptr) {
                          const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                          std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
-@@ -17830,7 +17957,7 @@ int main(int argc, char** argv) {
+@@ -17830,7 +17962,7 @@ int main(int argc, char** argv) {
                  if (sl.fly > 0 && (left < 0 || sl.stop || (sl.rd_ck >= 0 && p1 >= sl.rd_ck))) return 0;
                  // (cap: the rows a window may hold for this slot, its first one included)
                  auto rd_rows = [&](int cap) -> int {
@@ -345,7 +438,7 @@ index 518454255..c654043a3 100644
                      if (sl.pen_n > 0) f = std::min<int64_t>(f, left - 1);
                      if (sl.rd_ck > p1) f = std::min<int64_t>(f, sl.rd_ck - p1 - 1);
                      return (int) std::max<int64_t>(0, f);
-@@ -17846,7 +17973,7 @@ int main(int argc, char** argv) {
+@@ -17846,7 +17978,7 @@ int main(int argc, char** argv) {
              if (dr < 0) return -1;
              const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
                  pmtp_rows_per_slot - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
@@ -354,7 +447,7 @@ index 518454255..c654043a3 100644
              const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
              if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
                  sl.lk_at = sl.p;
-@@ -18059,7 +18186,7 @@ int main(int argc, char** argv) {
+@@ -18059,7 +18191,7 @@ int main(int argc, char** argv) {
                      ++bt_rows;
                      ++pipe_rows;
                      const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
@@ -363,7 +456,7 @@ index 518454255..c654043a3 100644
                      if (fin != nullptr) {
                          ends(fin);
                          continue;
-@@ -18077,7 +18204,7 @@ int main(int argc, char** argv) {
+@@ -18077,7 +18209,7 @@ int main(int argc, char** argv) {
                      strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
                      const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                      : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
@@ -372,7 +465,7 @@ index 518454255..c654043a3 100644
                      sl.ids.push_back(G.tok[blk.f + j]);
                      if (fin != nullptr) {
                          ends(fin);
-@@ -18096,7 +18223,7 @@ int main(int argc, char** argv) {
+@@ -18096,7 +18228,7 @@ int main(int argc, char** argv) {
                  // (it ended: no more drafts for it.  STRATA_SLOT_READ: its drafter still catches up on the rows this
                  // window kept, so the conversation's next turn - read in this slot - finds every cell of the draft
                  // layer's K/V; not at the context's end, where the chain's step would have no cell)
@@ -381,7 +474,7 @@ index 518454255..c654043a3 100644
                  const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
                  sl.draft_ready = false;
                  // row t pairs with the token at the next position: the window's picks, or - prompt rows - the prompt's
-@@ -18231,7 +18358,7 @@ int main(int argc, char** argv) {
+@@ -18231,7 +18363,7 @@ int main(int argc, char** argv) {
                      const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                      const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                      : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
@@ -390,7 +483,7 @@ index 518454255..c654043a3 100644
                      sl.ids.push_back(sl.x);
                      if (fin != nullptr) {
                          const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-@@ -18369,7 +18496,7 @@ int main(int argc, char** argv) {
+@@ -18369,7 +18501,7 @@ int main(int argc, char** argv) {
                              // its drafts, as pmtp_plan decided them just above: the lookup's or the draft layer's
                              const int nd = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
                                  sl.w_n, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
@@ -399,7 +492,7 @@ index 518454255..c654043a3 100644
                              for (int j = 0; j < nd; ++j) {
                                  G.rows[G.S] = b;
                                  G.tok[G.S] = sl.w_lk ? sl.lk_tok[(size_t) j] : sl.draft[(size_t) j];
-@@ -18573,6 +18700,28 @@ int main(int argc, char** argv) {
+@@ -18573,6 +18705,28 @@ int main(int argc, char** argv) {
              }
              // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
              // request's prompt and first token as a GEN 1, then continues it in that slot
@@ -428,7 +521,7 @@ index 518454255..c654043a3 100644
              if (line.rfind("BSTOP ", 0) == 0) {
                  const int b = std::atoi(line.c_str() + 6);
                  if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
-@@ -19148,11 +19297,20 @@ int main(int argc, char** argv) {
+@@ -19148,11 +19302,20 @@ int main(int argc, char** argv) {
              req_imgs.clear();
              if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
              // #6493: validate prompt + max_new before writing mrope_host (overflow-safe).
@@ -451,7 +544,7 @@ index 518454255..c654043a3 100644
              if (geni || !mrope_identity) {
                  // positions for every cell this request can reach; the identity again for a text request
                  std::string ve;
-@@ -19579,7 +19737,7 @@ int main(int argc, char** argv) {
+@@ -19579,7 +19742,7 @@ int main(int argc, char** argv) {
                      std::vector<int32_t> held = std::move(sl.ids);
                      held.resize((size_t) rd_from);
                      const bool held_cvec = sl.cvec;
@@ -460,7 +553,7 @@ index 518454255..c654043a3 100644
                      sl.ids = std::move(held);
                      sl.checks = std::move(kept);
                      sl.cvec = held_cvec;
-@@ -20982,7 +21140,7 @@ int main(int argc, char** argv) {
+@@ -20982,7 +21145,7 @@ int main(int argc, char** argv) {
                              strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
                              cudaDeviceSynchronize();
                          }
@@ -469,7 +562,7 @@ index 518454255..c654043a3 100644
                      }
                      const auto tco = Clock::now();
                      std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
-@@ -20998,7 +21156,7 @@ int main(int argc, char** argv) {
+@@ -20998,7 +21161,7 @@ int main(int argc, char** argv) {
                      }
                      for (const CoReq* c : used) {
                          BSlot& sl = bs[(size_t) c->slot];
@@ -478,7 +571,7 @@ index 518454255..c654043a3 100644
                          sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
                          sl.cached = true;
                          sl.cvec = want_cvec;
-@@ -21110,16 +21268,23 @@ int main(int argc, char** argv) {
+@@ -21110,16 +21273,23 @@ int main(int argc, char** argv) {
                  // where the rest is read the same way after it (more than a chunk and more than a short read left),
                  // text only, and into a slot that is not decoding.
                  auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
@@ -506,7 +599,7 @@ index 518454255..c654043a3 100644
                          sl.ids = std::move(pre);
                          sl.cached = true;
                          sl.partial = true;
-@@ -21139,6 +21304,7 @@ int main(int argc, char** argv) {
+@@ -21139,6 +21309,7 @@ int main(int argc, char** argv) {
                          return true;
                      }
                      if (can) bs[(size_t) ys].cached = false;   // half written
@@ -514,7 +607,27 @@ index 518454255..c654043a3 100644
                      std::fprintf(stderr, "strata batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
                                   (long long) n, ye.empty() ? "" : ": ", ye.c_str());
                      return false;
-@@ -23740,7 +23906,7 @@ int main(int argc, char** argv) {
+@@ -23732,6 +23903,19 @@ int main(int argc, char** argv) {
+                 }
+                 const auto tc1 = Clock::now();
+                 if (cont) {
++                    // DIAG (m6): the crash is an asynchronous write fault right after a hand-off.  Drain the device HERE so a fault in the hand-off copy
++                    // itself is caught (and named) now, and log what the slot holds against what it has mapped.  STRATA_DIAG_ROWS=0 turns it off.
++                    if (const char* dv = std::getenv("STRATA_DIAG_ROWS"); dv == nullptr || dv[0] != '0') {
++                        const cudaError_t de = cudaDeviceSynchronize();
++                        const int64_t dmp = slot_mapped_cells(admit_slot);
++                        std::fprintf(stderr, "strata diag: hand-off slot %d: %lld tokens (p=%lld, budget %lld), mapped %lld cells, cap %lld, %s\n",
++                                     admit_slot, (long long) live.size(), (long long) p, (long long) admit_max_new,
++                                     dmp == INT64_MAX ? -1LL : (long long) dmp, (long long) bs[(size_t) admit_slot].cap,
++                                     de == cudaSuccess ? "device ok" : cudaGetErrorString(de));
++                        if (dmp != INT64_MAX && (int64_t) live.size() + 1 > dmp)
++                            std::fprintf(stderr, "strata diag: hand-off slot %d: the slot holds %lld tokens but has %lld cells mapped  <== BEYOND MAPPED\n",
++                                         admit_slot, (long long) live.size(), (long long) dmp);
++                    }
+                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
+                     if (!ver.set_slot_logit_bias(admit_slot, req_bias, err)) {   // and its own logit bias
+                         std::printf("ERR %s\n", err.c_str());
+@@ -23740,7 +23924,7 @@ int main(int argc, char** argv) {
                      BSlot& sl = bs[(size_t) admit_slot];
                      if (ckpt_pool.on())
                          for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
@@ -756,7 +869,7 @@ index 000000000..752b91a95
 +</body>
 +</html>
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index a8fad5ee4..b19f6a2ec 100644
+index a8fad5ee4..138d765e6 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
 @@ -677,6 +677,10 @@ class ConvCacheLog:
@@ -801,7 +914,43 @@ index a8fad5ee4..b19f6a2ec 100644
              m = self.EVENT.search(line)
              if m:
                  st = self.state
-@@ -1091,6 +1119,27 @@ class StrataEngine:
+@@ -820,6 +848,27 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
+         env.pop("STRATA_BATCH_TELEMETRY", None)
+ 
+ 
++def run_pre_engine_hook():
++    """STRATA_PRE_ENGINE_CMD (unset: nothing happens): a command run before EVERY engine start - the first one and the restart after
++    a crash alike (StrataEngine.__init__ is both).  The engine sizes its slot pool once, from the VRAM free at that moment, so a program
++    that shares the card (an image/video generator mid-job) can leave it an empty pool; the command can free the card first.
++    It never blocks the start: a failure or a timeout (STRATA_PRE_ENGINE_TIMEOUT, default 60 s) is logged and the engine starts anyway."""
++    cmd = os.environ.get("STRATA_PRE_ENGINE_CMD")
++    if not cmd:
++        return
++    print(f"[strata] before the engine starts: {cmd}", flush=True)
++    try:
++        r = subprocess.run(cmd, shell=True, capture_output=True, text=True,
++                           timeout=float(os.environ.get("STRATA_PRE_ENGINE_TIMEOUT") or 60))
++        out = ((r.stdout or "") + (r.stderr or "")).strip()
++        if out:
++            print("[strata] pre-engine command: " + out[-400:].replace("\n", " | "), flush=True)
++        if r.returncode:
++            print(f"[strata] the pre-engine command exited with {r.returncode}; starting the engine anyway", flush=True)
++    except Exception as e:
++        print(f"[strata] the pre-engine command failed ({e}); starting the engine anyway", flush=True)
++
++
+ class StrataEngine:
+     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
+     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
+@@ -944,6 +993,7 @@ class StrataEngine:
+                   "STRATA_ENGINE_NICE=0 turns it off)", flush=True)
+         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
+         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
++        run_pre_engine_hook()                            # STRATA_PRE_ENGINE_CMD: e.g. free the card of other programs before the engine sizes its slot pool
+         spawned_at = time.monotonic()
+         try:
+             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+@@ -1091,6 +1141,27 @@ class StrataEngine:
          # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
          asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
          self.batch = int(self.info.get("batch_slots") or 0)
@@ -829,7 +978,7 @@ index a8fad5ee4..b19f6a2ec 100644
          if asked and self.batch != asked:
              print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                    "(its log says why)", flush=True)
-@@ -1993,6 +2042,16 @@ class StrataEngine:
+@@ -1993,6 +2064,16 @@ class StrataEngine:
  
      YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
  
@@ -846,7 +995,7 @@ index a8fad5ee4..b19f6a2ec 100644
      def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
          """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
          `after_epoch`: a request whose read gave way lets the requests waiting then go first.
-@@ -2102,6 +2161,8 @@ class StrataEngine:
+@@ -2102,6 +2183,8 @@ class StrataEngine:
                      continue
                  if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
                      continue
@@ -855,7 +1004,7 @@ index a8fad5ee4..b19f6a2ec 100644
                  slot = self.pick_slot(prompt)
                  if slot is None:
                      break
-@@ -2133,17 +2194,34 @@ class StrataEngine:
+@@ -2133,17 +2216,34 @@ class StrataEngine:
      SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
      SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
  
@@ -893,7 +1042,7 @@ index a8fad5ee4..b19f6a2ec 100644
  
      # INFO slot_read=1: the engine reads the next turn of a conversation in the slot that holds it - no copy to its
      # main sessions and back, no other slot stopped (BGEN ... slot_read=1; it answers DONE and BADM without a token).
-@@ -2169,6 +2247,12 @@ class StrataEngine:
+@@ -2169,6 +2269,12 @@ class StrataEngine:
              return sum(1 for b in range(self.batch)
                         if self.slot_busy[b] or now - self.slot_used[b] <= self.PARALLEL_STICKY_S) >= 2
  
@@ -906,7 +1055,7 @@ index a8fad5ee4..b19f6a2ec 100644
      def _turn_in_slot(self, prompt: list[int]) -> bool:
          """This prompt is the next turn of a conversation a free slot holds, and several conversations are going on:
          it is read in that slot (slot_read) instead of on the solo path."""
-@@ -2232,6 +2316,32 @@ class StrataEngine:
+@@ -2232,6 +2338,32 @@ class StrataEngine:
              return any(e[0] * 2 <= plen for e in self.wait_lens)
  
      def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -939,7 +1088,7 @@ index a8fad5ee4..b19f6a2ec 100644
          """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
          - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
          its prompt + what it generated: the engine reuses that prefix).  Otherwise: BGEN into a free slot, then the
-@@ -2242,6 +2352,13 @@ class StrataEngine:
+@@ -2242,6 +2374,13 @@ class StrataEngine:
          admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
          if not self.alive():
              raise EngineDied("the engine is unavailable; this request was not sent")
@@ -953,7 +1102,7 @@ index a8fad5ee4..b19f6a2ec 100644
          self.progress, self.progress_ms, self.reused = None, 0, 0
          born = self.gen                                 # the engine process this request is sent to
          hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-@@ -2276,7 +2393,7 @@ class StrataEngine:
+@@ -2276,7 +2415,7 @@ class StrataEngine:
          reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
          carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
          yielded_legs = []    # prompt reads that gave way before producing output
@@ -962,7 +1111,7 @@ index a8fad5ee4..b19f6a2ec 100644
                                             prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
          if not ok:
              self._release_preslot(cancel)
-@@ -2293,12 +2410,13 @@ class StrataEngine:
+@@ -2293,12 +2432,13 @@ class StrataEngine:
          stop_sent = False
          admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
          yields, solo_again, refused = 0, 0, 0
@@ -977,7 +1126,7 @@ index a8fad5ee4..b19f6a2ec 100644
                      if not ok:
                          return
                      holding, born = True, self.gen                  # (the engine it now has the control lines of)
-@@ -2308,7 +2426,7 @@ class StrataEngine:
+@@ -2308,7 +2448,7 @@ class StrataEngine:
                  if getattr(self, "inkling_engine", False) and self.batch > 1:
                      solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                  else:
@@ -986,7 +1135,7 @@ index a8fad5ee4..b19f6a2ec 100644
                  if solo:
                      if getattr(self, "inkling_engine", False) and self.batch:
                          if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
-@@ -2345,8 +2463,10 @@ class StrataEngine:
+@@ -2345,8 +2485,10 @@ class StrataEngine:
                          if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                  self._shorter_waiting(len(prompt))):
                              with self.slot_cv:          # the slot the part read will wait in
@@ -998,7 +1147,7 @@ index a8fad5ee4..b19f6a2ec 100644
                                      self.slot_busy[reserved] = True
                                      self.slot_claims.add(reserved)
                              if reserved is not None:
-@@ -2400,10 +2520,14 @@ class StrataEngine:
+@@ -2400,10 +2542,14 @@ class StrataEngine:
                                  raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                              patience = pick_t0 + self.OWN_SLOT_WAIT_S
                              with self.slot_cv:
@@ -1014,7 +1163,7 @@ index a8fad5ee4..b19f6a2ec 100644
                                      if admit_wait:
                                          admit_wait = False
                                          self.admitting = max(0, self.admitting - 1)
-@@ -2418,7 +2542,7 @@ class StrataEngine:
+@@ -2418,7 +2564,7 @@ class StrataEngine:
                                  self.ctl.release()
                                  holding = False
                              with self.slot_cv:
@@ -1023,7 +1172,7 @@ index a8fad5ee4..b19f6a2ec 100644
                                      if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                          # the stall check of #1317 only watches a request on the control lines; one
                                          # waiting here is covered by looking for a slot nobody owns, and by saying so
-@@ -2429,13 +2553,13 @@ class StrataEngine:
+@@ -2429,13 +2575,13 @@ class StrataEngine:
                                                    f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                    f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                      self._reap_orphan_slots()
@@ -1039,7 +1188,7 @@ index a8fad5ee4..b19f6a2ec 100644
                                  if not ok:
                                      return
                                  holding, born = True, self.gen
-@@ -2448,7 +2572,7 @@ class StrataEngine:
+@@ -2448,7 +2594,7 @@ class StrataEngine:
                          holding = False
                          with self.slot_cv:
                              epoch = self.ctl_epoch
@@ -1048,7 +1197,7 @@ index a8fad5ee4..b19f6a2ec 100644
                          if not ok:
                              return
                          if self.gen != born:                    # #4451: the slot it holds was the old engine's
-@@ -2581,7 +2705,7 @@ class StrataEngine:
+@@ -2581,7 +2727,7 @@ class StrataEngine:
                              continue
                          yield t
                          if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
@@ -1057,7 +1206,7 @@ index a8fad5ee4..b19f6a2ec 100644
                              self._send_for(born, f"BSTOP {slot}")   # alone now: on with the drafts (below)
                              going_solo = True
                      elif line.startswith("BDONE "):
-@@ -2780,7 +2904,67 @@ class StrataEngine:
+@@ -2780,7 +2926,67 @@ class StrataEngine:
          "dflash2" (drafting.engine_info), and the check for "dspark" alone silently turned the slot-0 preference off."""
          return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
  
@@ -1126,7 +1275,7 @@ index a8fad5ee4..b19f6a2ec 100644
          """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
          prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
          conversations other slots hold stay for their next turns.  None: every slot is busy."""
-@@ -2792,6 +2976,15 @@ class StrataEngine:
+@@ -2792,6 +2998,15 @@ class StrataEngine:
                  if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
                      return None
          free = [b for b in self.slot_order if not self.slot_busy[b]]
@@ -1142,7 +1291,7 @@ index a8fad5ee4..b19f6a2ec 100644
          if not free:
              return None
          gs = getattr(self, "slot_gs", 0)
-@@ -2816,7 +3009,9 @@ class StrataEngine:
+@@ -2816,7 +3031,9 @@ class StrataEngine:
              # worth keeping (a held start of fewer than SLOT0_PREFIX_MAX tokens re-prefills in well under a second) beats slot 0; a real conversation keeps its slot
              return 0
          # without --batch-groups a held prefix of any length is taken, as before
@@ -1153,7 +1302,7 @@ index a8fad5ee4..b19f6a2ec 100644
              return best
          # with --batch-groups: the group with the fewest busy slots first, so the requests spread over the
          # pipeline's stages (two requests in one group leave the other stage idle); then empty, then least recent
-@@ -2824,7 +3019,10 @@ class StrataEngine:
+@@ -2824,7 +3041,10 @@ class StrataEngine:
          for b in range(self.batch):
              if self.slot_busy[b]:
                  busy_in[self.slot_group[b]] = busy_in.get(self.slot_group[b], 0) + 1
@@ -1165,7 +1314,7 @@ index a8fad5ee4..b19f6a2ec 100644
                                          bool(self.slot_held[b]),
                                          len(self.slot_held[b]) >= self.SIDE_REQUEST_MIN,
                                          self.slot_used[b]))
-@@ -4468,6 +4666,8 @@ class Service:
+@@ -4468,6 +4688,8 @@ class Service:
          self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
          self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
          self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -1174,7 +1323,7 @@ index a8fad5ee4..b19f6a2ec 100644
          self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
          try:                                          # Inkling: one default thinking budget for every level (STRATA_INKLING_THINKING_BUDGET, tokens, 0 = none); None: by level
              env_budget = os.environ.get("STRATA_INKLING_THINKING_BUDGET", "").strip()
-@@ -5487,6 +5687,194 @@ class Service:
+@@ -5487,6 +5709,197 @@ class Service:
                      print(f"[strata] idle unload: {e}", flush=True)
          threading.Thread(target=loop, daemon=True).start()
  
@@ -1262,7 +1411,10 @@ index a8fad5ee4..b19f6a2ec 100644
 +
 +    def usage_load(self):
 +        self.usage_lock = threading.Lock()
-+        self.usage_path = os.environ.get("STRATA_USAGE_FILE") or os.path.join(os.path.dirname(self.shared_path or "/mnt/ai/strata/x"), "usage-history.json")
++        cfg_dir = os.getcwd()                                  # next to the --config file (shared_path is not set yet when this runs)
++        if "--config" in sys.argv and sys.argv.index("--config") + 1 < len(sys.argv):
++            cfg_dir = os.path.dirname(os.path.abspath(sys.argv[sys.argv.index("--config") + 1]))
++        self.usage_path = os.environ.get("STRATA_USAGE_FILE") or os.path.join(cfg_dir, "usage-history.json")
 +        self.usage_days, self.usage_dirty = {}, False
 +        try:
 +            with open(self.usage_path, "r", encoding="utf-8") as fh:
@@ -1369,7 +1521,7 @@ index a8fad5ee4..b19f6a2ec 100644
      def set_shared(self, defaults) -> dict:
          """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
          self.shared = clean_shared_defaults(defaults, hy4=self.hy4)
-@@ -6932,6 +7320,7 @@ class Service:
+@@ -6932,6 +7345,7 @@ class Service:
                                  t["prompt_tokens"] += seen
                                  t["reused"] += last.get("reused") or 0
                                  t["output_tokens"] += n
@@ -1377,7 +1529,7 @@ index a8fad5ee4..b19f6a2ec 100644
                                  t["prompt_ms"] += last.get("prompt_ms") or 0.0
                                  t["decode_ms"] += last.get("decode_ms") or 0.0
                                  t["drafts_offered"] += last.get("drafts_offered") or 0
-@@ -7841,6 +8230,27 @@ def make_handler(svc: Service):
+@@ -7841,6 +8255,27 @@ def make_handler(svc: Service):
                  self.end_headers()
                  self.wfile.write(body)
                  return
@@ -1405,7 +1557,7 @@ index a8fad5ee4..b19f6a2ec 100644
              if path == "/metrics/prometheus":
                  if self._authorized():
                      body = svc.prometheus().encode()
-@@ -10084,6 +10494,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -10084,6 +10519,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
          per_replica = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
          svc.requested_slots = per_replica * len(groups) if groups else per_replica
      svc.answer_room = cfg.get("answer_room") is not False

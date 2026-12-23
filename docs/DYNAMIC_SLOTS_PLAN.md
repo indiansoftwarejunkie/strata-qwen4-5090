@@ -217,3 +217,26 @@ A "Usage" section at the bottom of the dashboard: today's sessions, tokens gener
 config (written every 30 s, survives restarts; full history as JSON at `/dashboard/usage`). A "session" is a request that starts a new conversation (under 10% of its prompt
 came from a cache), an approximation because the server has no conversation id. Busy time is wall-clock time with at least one request running (sampled every 2 s), so
 overlapping requests count once; the per-request total and decode seconds are kept as well.
+
+### Crash fix: a slot's draft row past its mapped K/V (engine tag `dynslots-m7-crashfix`) - FIXED 2026-12-22
+The engine ended about once a day with `verify batch: an illegal memory access was encountered` (GPU Xid 31, a write to an unmapped page). Cause: with `--batch-mtp`,
+every window gave each active slot one draft row at position p + 1 without checking the slot's capacity. The finish test after each emitted token lets a slot reach
+p = cap - 1, so the next window carried a token row at cap - 1 and a draft row at cap, one cell past what an elastic slot has mapped. The DFlash2 and pipelined planners
+already bounded their rows by cap - p - 2; the plain `--batch-mtp` builder did not. Now a slot gets its draft row only where p + 2 <= cap, and otherwise runs that window with
+its token alone. It needs a slot that decodes to its mapped limit (admission maps only the prompt + 9 cells), which is why it was rare.
+
+Reproduced on the RTX 5090 (Qwen4-35B-A3B, `--batch 5 --slot-elastic --batch-mtp`) with a ~65.5K-token prompt, a decode past the limit and a second request keeping the engine
+in batch windows: the old engine crashed on the first trial with the production signature. The same 14-trial sweep on the fixed engine ran clean, each trial ending at the
+limit with `finish=length`; a 24-turn multi-turn run (prompts to 27K) and a 5-parallel burst also ran without a fault. **Not tested:** a non-elastic slot at its full capacity,
+which had the same unguarded row.
+
+Diagnostics added (`STRATA_DIAG_ROWS=0` turns them off): every batch window's rows are checked against their slot's mapped cells and a violation is logged with the rows; a GPU
+fault reported by a window's sync dumps every row (slot, position, mapped cells) before the engine ends; each hand-off into a slot drains the device so a fault in the copy is
+caught there.
+
+### Optional hook before every engine start: `STRATA_PRE_ENGINE_CMD`
+The engine sizes its slot pool once, from the VRAM that is free when it starts. Another program on the card (an image or video generator mid-job) can leave it an empty pool:
+with ComfyUI rendering, one start saw 296 MiB free, built a pool of 0 cells and refused every request. The server wrapper restarts a crashed engine itself, so a hook outside it
+would miss that case. If the environment variable `STRATA_PRE_ENGINE_CMD` is set, the server runs that command just before every engine start (first start and restarts alike).
+Unset: nothing happens. A failure or a timeout (`STRATA_PRE_ENGINE_TIMEOUT`, default 60 s) is logged and the engine starts anyway. Tested with a video render running: a service
+restart and a killed engine (restarted by the wrapper) each ran the command, which freed the card, and each start sized a full pool.
